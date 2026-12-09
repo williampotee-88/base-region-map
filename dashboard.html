@@ -107,9 +107,9 @@
   // 健壮的 echarts 加载：依次尝试多个源，任一成功即止
   window.__echartsReady = (function(){
     var sources = [
+      'vendor/echarts.min.js',
       'https://registry.npmmirror.com/echarts/5.4.3/files/dist/echarts.min.js',
-      'https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js',
-      'vendor/echarts.min.js'
+      'https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js'
     ];
     return new Promise(function(resolve, reject){
       var i = 0;
@@ -129,7 +129,7 @@
   })();
 </script>
 <script type="module">
-import { dashboard, bitable, FieldType, DashboardState, GroupMode } from 'https://cdn.jsdelivr.net/npm/@lark-base-open/js-sdk@1.0.2/dist/index.mjs';
+import { dashboard, bitable, FieldType, DashboardState, GroupMode } from './vendor/js-sdk/index.mjs';
 
 const $ = id => document.getElementById(id);
 const fatal = (msg)=> window.__fatal ? window.__fatal(msg) : console.error(msg);
