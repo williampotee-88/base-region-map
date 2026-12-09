@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>区域数据地图 · 中国省市</title>
+<style>
+  :root{
+    --bg:#ffffff; --panel:#ffffff; --border:#e5e6eb; --text:#1d2129; --sub:#4e5969;
+    --muted:#86909c; --brand:#1664ff; --brandSoft:#e8f3ff; --shadow:0 2px 8px rgba(0,0,0,.08);
+  }
+  [data-theme="dark"]{
+    --bg:#17171a; --panel:#1f1f22; --border:#333; --text:#e8e8e8; --sub:#c9cdd4;
+    --muted:#86909c; --brand:#4d8cff; --brandSoft:#1a2a44; --shadow:0 2px 8px rgba(0,0,0,.4);
+  }
+  *{box-sizing:border-box;}
+  html,body{height:100%;margin:0;}
+  body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    background:var(--bg);color:var(--text);display:flex;flex-direction:column;height:100vh;overflow:hidden;}
+
+  /* 顶部工具条 */
+  header{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;
+    padding:10px 14px;border-bottom:1px solid var(--border);background:var(--panel);}
+  .field{display:flex;flex-direction:column;gap:3px;min-width:150px;}
+  .field label{font-size:11px;color:var(--muted);font-weight:500;}
+  select{height:30px;padding:0 8px;border:1px solid var(--border);border-radius:6px;
+    background:var(--bg);color:var(--text);font-size:13px;outline:none;max-width:280px;}
+  select:focus{border-color:var(--brand);}
+  .spacer{flex:1 1 auto;}
+  button{height:30px;padding:0 12px;border:1px solid var(--border);border-radius:6px;
+    background:var(--panel);color:var(--text);font-size:13px;cursor:pointer;transition:.15s;}
+  button:hover{border-color:var(--brand);color:var(--brand);}
+  button.primary{background:var(--brand);color:#fff;border-color:var(--brand);}
+  button.primary:hover{opacity:.9;color:#fff;}
+  button:disabled{opacity:.45;cursor:not-allowed;}
+
+  /* 地图区 */
+  #mapWrap{flex:1 1 auto;position:relative;min-height:0;}
+  #map{position:absolute;inset:0;}
+
+  /* 面包屑 / 返回 */
+  #crumb{position:absolute;top:10px;left:12px;z-index:5;display:flex;align-items:center;gap:8px;
+    font-size:13px;color:var(--sub);background:var(--panel);border:1px solid var(--border);
+    border-radius:8px;padding:6px 10px;box-shadow:var(--shadow);}
+  #crumb .back{cursor:pointer;color:var(--brand);font-weight:500;display:none;}
+  #crumb .back.show{display:inline;}
+
+  /* 提示/空态 */
+  #hint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    flex-direction:column;gap:12px;color:var(--muted);font-size:14px;text-align:center;padding:24px;}
+  #hint .big{font-size:32px;opacity:.5;}
+  .hidden{display:none!important;}
+
+  /* 加载遮罩 */
+  #loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    background:var(--bg);z-index:20;font-size:14px;color:var(--sub);}
+  .spin{width:22px;height:22px;border:3px solid var(--border);border-top-color:var(--brand);
+    border-radius:50%;animation:sp .8s linear infinite;margin-right:8px;}
+  @keyframes sp{to{transform:rotate(360deg);}}
+
+  /* 图例 */
+  #legend{position:absolute;right:14px;bottom:14px;z-index:5;background:var(--panel);
+    border:1px solid var(--border);border-radius:8px;padding:10px 12px;box-shadow:var(--shadow);
+    font-size:12px;color:var(--sub);min-width:150px;}
+  #legend .title{font-weight:600;color:var(--text);margin-bottom:6px;font-size:12px;}
+  #legend .bar{height:10px;border-radius:3px;margin:4px 0;}
+  #legend .row{display:flex;justify-content:space-between;color:var(--muted);font-size:11px;}
+
+  /* 统计角标 */
+  #stat{position:absolute;left:14px;bottom:14px;z-index:5;background:var(--panel);
+    border:1px solid var(--border);border-radius:8px;padding:8px 12px;box-shadow:var(--shadow);
+    font-size:12px;color:var(--sub);}
+  #stat b{color:var(--text);font-size:14px;}
+
+  .toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:99;
+    background:#f53f3f;color:#fff;padding:8px 16px;border-radius:6px;font-size:13px;
+    box-shadow:var(--shadow);opacity:0;transition:.25s;pointer-events:none;}
+  .toast.show{opacity:1;}
+</style>
+</head>
+<body data-theme="light">
+  <header>
+    <div class="field">
+      <label>数据表</label>
+      <select id="tableSel"></select>
+    </div>
+    <div class="field">
+      <label>区域字段（省/市/地址/地理位置）</label>
+      <select id="regionSel"></select>
+    </div>
+    <div class="field">
+      <label>数值字段（不选=按条数计数）</label>
+      <select id="valueSel"></select>
+    </div>
+    <div class="spacer"></div>
+    <button id="refreshBtn" class="primary">刷新数据</button>
+  </header>
+
+  <div id="mapWrap">
+    <div id="map"></div>
+    <div id="crumb">
+      <span class="back" id="backBtn">‹ 返回全国</span>
+      <span id="crumbText">全国</span>
+    </div>
+    <div id="legend" class="hidden">
+      <div class="title" id="legendTitle">数值</div>
+      <div class="bar" id="legendBar"></div>
+      <div class="row"><span id="legendMin">0</span><span id="legendMax">0</span></div>
+    </div>
+    <div id="stat" class="hidden"><b id="statVal">0</b> <span id="statLabel">条记录</span></div>
+    <div id="hint">
+      <div class="big">🗺️</div>
+      <div id="hintText">正在加载多维表格…</div>
+    </div>
+    <div id="loading"><span class="spin"></span>正在读取数据…</div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script type="module">
+import { bitable, FieldType } from './vendor/js-sdk/index.mjs';
+import './vendor/echarts.min.js';           // 挂载到 window.echarts
+const echarts = window.echarts;
+
+/* ---------------- 全局状态 ---------------- */
+const state = {
+  tables: [],
+  table: null,
+  fieldMetas: [],
+  records: [],           // [{fields:{fid:val}}]
+  regionMeta: null,
+  valueMeta: null,
+  level: 'country',      // country | province
+  drillProvince: null,   // {adcode,name}
+  provinceGeo: {},       // cache adcode -> geojson
+  names: { provByAd: {}, provAlias: {}, cityByProv: {} },
+  chart: null,
+};
+
+const $ = (id) => document.getElementById(id);
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),2600); }
+
+/* ---------------- 名称归一化 ---------------- */
+// 去掉行政区后缀，得到用于匹配的短名
+function shortName(name){
+  if(!name) return '';
+  let s = String(name).trim();
+  // 自治州/地区/盟 等
+  s = s.replace(/(特别行政区|自治区|自治州|自治县|地区|林区|盟|省|市|县|区)$/,'');
+  // 少数民族前缀
+  s = s.replace(/(壮族|回族|维吾尔|藏族|彝族|苗族|侗族|白族|傣族|哈尼族|傈僳族|布依族|土家族|朝鲜族|蒙古族|哈萨克|柯尔克孜)+$/,'');
+  return s || String(name).trim();
+}
+// 省级别名表：全称 / 短名 / adcode 前缀 都映射到 adcode
+function buildProvinceAliases(cn){
+  const byAd = {}, alias = {};
+  for(const f of cn.features){
+    const p = f.properties;
+    if(!p.name || !p.adcode) continue;      // 跳过九段线占位
+    const ad = String(p.adcode);
+    if(ad.length!==6) continue;
+    byAd[ad] = p.name;
+    alias[p.name] = ad;
+    alias[shortName(p.name)] = ad;
+    // 常见简称：北京/广东 等后面再兜底
+  }
+  // 常见简称补充（直辖市/自治区）
+  const extra = {北京:'110000',上海:'310000',天津:'120000',重庆:'500000',
+    内蒙古:'150000',广西:'450000',西藏:'540000',宁夏:'640000',新疆:'650000',
+    香港:'810000',澳门:'820000',台湾:'710000'};
+  for(const k in extra){ if(!alias[k]) alias[k]=extra[k]; }
+  return { provByAd: byAd, provAlias: alias };
+}
+
+/* ---------------- 读取单元格 -> 区域名 / 数值 ---------------- */
+function valueFromCell(meta, cell){
+  if(cell===null||cell===undefined) return null;
+  const t = meta.type;
+  if(t===FieldType.Location && cell && typeof cell==='object'){
+    return { level:'location', pname:cell.pname||'', cityname:cell.cityname||'', adname:cell.adname||'',
+             name:cell.name||'', fullAddress:cell.fullAddress||cell.address||'' };
+  }
+  if((t===FieldType.SingleSelect || t===FieldType.MultiSelect)){
+    if(Array.isArray(cell)) return cell.map(v=>v&&v.text).filter(Boolean).join(',');
+    if(cell && cell.text!==undefined) return String(cell.text);
+    return cell?String(cell):null;
+  }
+  if(typeof cell==='string') return cell;
+  if(typeof cell==='number') return cell;
+  // 文本段
+  if(Array.isArray(cell) && cell[0] && cell[0].text!==undefined){
+    return cell.map(s=>s.text).join('');
+  }
+  if(cell && cell.text!==undefined) return String(cell.text);
+  return null;
+}
+function numberFromCell(meta, cell){
+  if(cell===null||cell===undefined||cell==='') return 0;
+  if(typeof cell==='number') return cell;
+  if(Array.isArray(cell)){
+    // formula 数值数组 / 文本段
+    if(cell[0]&&typeof cell[0]==='number') return Number(cell[0])||0;
+    const s = cell.map(v=>v&&v.text!==undefined?v.text:v).join('');
+    const n = parseFloat(String(s).replace(/[^0-9.\-]/g,'')); return isNaN(n)?0:n;
+  }
+  const n = parseFloat(String(cell).replace(/[^0-9.\-]/g,''));
+  return isNaN(n)?0:n;
+}
+
+/* ---------------- 确定一条记录的省/市归属 ---------------- */
+// 返回 {provAd, cityName} ；市级名用于下钻聚合
+function resolveRegion(regionMeta, cell){
+  const v = valueFromCell(regionMeta, cell);
+  if(v===null) return null;
+  if(v && v.level==='location'){
+    const provAd = state.names.provAlias[v.pname] || state.names.provAlias[shortName(v.pname)];
+    const cityName = v.cityname || v.adname || '';
+    return provAd ? { provAd, cityName } : null;
+  }
+  // 文本/选项：从字符串里识别省、市
+  const text = String(v);
+  if(!text.trim()) return null;
+  // 1) 先找省级
+  let provAd = null;
+  // 遍历省别名，取最长匹配（避免"河南"误配"河南……"之类）
+  const aliases = Object.keys(state.names.provAlias).sort((a,b)=>b.length-a.length);
+  for(const a of aliases){
+    if(a && text.includes(a)){ provAd = state.names.provAlias[a]; break; }
+  }
+  // 2) 市：从文本里找 "X市/Y州/Z盟" 片段
+  let cityName = '';
+  const m = text.match(/[一-龥]{2,}(市|地区|自治州|盟)/);
+  if(m) cityName = m[0];
+  return provAd ? { provAd, cityName } : null;
+}
+
+/* ---------------- 聚合 ---------------- */
+function aggregate(records){
+  // province: ad -> sum
+  const provSum = {};
+  // city: provAd -> { cityName -> sum }
+  const citySum = {};
+  let total = 0, matched = 0;
+  for(const rec of records){
+    const reg = resolveRegion(state.regionMeta, rec.fields[state.regionMeta.id]);
+    if(!reg){ continue; }
+    matched++;
+    const val = state.valueMeta ? numberFromCell(state.valueMeta, rec.fields[state.valueMeta.id]) : 1;
+    total += val;
+    provSum[reg.provAd] = (provSum[reg.provAd]||0) + val;
+    if(reg.cityName){
+      const key = state.names.provByAd[reg.provAd] || reg.provAd;
+      citySum[key] = citySum[key] || {};
+      citySum[key][reg.cityName] = (citySum[key][reg.cityName]||0) + val;
+    }
+  }
+  return { provSum, citySum, total, matched, count: records.length };
+}
+
+/* ---------------- 地图渲染 ---------------- */
+function ensureChart(){
+  if(!state.chart){ state.chart = echarts.init($('map'), null, {renderer:'canvas'}); }
+  return state.chart;
+}
+function colorScale(min,max){
+  // 浅蓝 -> 深蓝
+  return { min, max, colors:['#e8f3ff','#6aa1ff','#1664ff','#0e3fa8'] };
+}
+
+function renderCountry(agg){
+  const chart = ensureChart();
+  const data = Object.entries(agg.provSum).map(([ad,val])=>({
+    name: state.names.provByAd[ad] || ad, value: val, adcode: ad
+  }));
+  const values = data.map(d=>d.value);
+  const min = values.length?Math.min(...values):0;
+  const max = values.length?Math.max(...values):1;
+
+  chart.showLoading({text:'渲染中…',color:'#1664ff',maskColor:'transparent'});
+  fetch('data/cn.json').then(r=>r.json()).then(geo=>{
+    echarts.registerMap('china', geo);
+    chart.hideLoading();
+    chart.setOption({
+      backgroundColor:'transparent',
+      tooltip:{ trigger:'item', formatter:(p)=>{
+        const d=p.data; if(!d) return p.name+'<br/>无数据';
+        return `<b>${p.name}</b><br/>${d.value.toLocaleString()}${state.valueMeta?'':' 条'}`;
+      }},
+      visualMap:{ show:false, min, max, inRange:{color:['#e8f3ff','#6aa1ff','#1664ff','#0e3fa8']} },
+      series:[{
+        type:'map', map:'china', roam:true, zoom:1.15,
+        label:{show:false},
+        itemStyle:{ areaColor:'#eef1f5', borderColor:'#c9cdd4' },
+        emphasis:{ label:{show:true}, itemStyle:{areaColor:'#ffd591'} },
+        select:{ label:{show:false}, itemStyle:{areaColor:'#4d8cff'} },
+        data
+      }]
+    }, true);
+    chart.off('click');
+    chart.on('click', (p)=>{
+      const d = p.data;
+      if(d && d.adcode){ drillToProvince(d.adcode, p.name); }
+      else { toast('该区域暂无可下钻数据'); }
+    });
+  }).catch(e=>{ chart.hideLoading(); toast('地图数据加载失败：'+e.message); });
+
+  updateLegend(min,max);
+  updateStat(agg.matched, agg.count);
+}
+function renderProvince(provAd, provName, agg){
+  const chart = ensureChart();
+  const cityMap = agg.citySum[provName] || {};
+  const data = Object.entries(cityMap).map(([name,val])=>({ name, value: val }));
+  const values = data.map(d=>d.value);
+  const min = values.length?Math.min(...values):0;
+  const max = values.length?Math.max(...values):1;
+
+  chart.showLoading({text:'加载地市数据…',color:'#1664ff',maskColor:'transparent'});
+  const load = state.provinceGeo[provAd]
+    ? Promise.resolve(state.provinceGeo[provAd])
+    : fetch(`data/provinces/${provAd}.json`).then(r=>{ if(!r.ok) throw new Error('无地市数据'); return r.json(); });
+  load.then(geo=>{
+    state.provinceGeo[provAd]=geo;
+    // 地市名与 geojson 名称对齐：按短名匹配
+    const geoName = {};
+    for(const f of geo.features){
+      const nm=f.properties && f.properties.name; if(nm) geoName[shortName(nm)] = nm;
+    }
+    const aligned = data.map(d=>({ ...d, name: geoName[shortName(d.name)] || d.name }));
+    echarts.registerMap('prov_'+provAd, geo);
+    chart.hideLoading();
+    chart.setOption({
+      backgroundColor:'transparent',
+      tooltip:{ trigger:'item', formatter:(p)=>{
+        const d=p.data; if(!d) return p.name+'<br/>无数据';
+        return `<b>${p.name}</b><br/>${d.value.toLocaleString()}${state.valueMeta?'':' 条'}`;
+      }},
+      visualMap:{ show:false, min, max, inRange:{color:['#e8f3ff','#6aa1ff','#1664ff','#0e3fa8']} },
+      series:[{
+        type:'map', map:'prov_'+provAd, roam:true, zoom:1.1,
+        label:{show:true,fontSize:10,color:'#4e5969'},
+        itemStyle:{ areaColor:'#eef1f5', borderColor:'#c9cdd4' },
+        emphasis:{ itemStyle:{areaColor:'#ffd591'} },
+        data: aligned
+      }]
+    }, true);
+    chart.off('click');
+  }).catch(e=>{
+    chart.hideLoading();
+    toast(e.message.includes('地市') ? `${provName}暂无下钻数据，显示省级总览` : '加载失败：'+e.message);
+  });
+  updateLegend(min,max);
+  $('crumbText').textContent = provName + ' · 地市';
+  $('backBtn').classList.add('show');
+}
+function updateLegend(min,max){
+  $('legend').classList.remove('hidden');
+  $('legendTitle').textContent = state.valueMeta ? (state.valueMeta.name||'数值') : '记录条数';
+  $('legendBar').style.background = 'linear-gradient(90deg,#e8f3ff,#6aa1ff,#1664ff,#0e3fa8)';
+  const fmt=(n)=> n>=10000 ? (n/10000).toFixed(1)+'万' : Math.round(n).toLocaleString();
+  $('legendMin').textContent = fmt(min);
+  $('legendMax').textContent = fmt(max);
+}
+function updateStat(matched,total){
+  $('stat').classList.remove('hidden');
+  $('statVal').textContent = matched;
+  $('statLabel').textContent = `条已定位 / 共 ${total} 条`;
+}
+
+/* ---------------- 下钻控制 ---------------- */
+function drillToProvince(adcode, name){
+  state.level='province'; state.drillProvince={adcode,name};
+  $('crumbText').textContent = name;
+  $('backBtn').classList.add('show');
+  const agg = state._agg;
+  if(agg) renderProvince(adcode, name, agg);
+}
+function backToCountry(){
+  state.level='country'; state.drillProvince=null;
+  $('backBtn').classList.remove('show');
+  $('crumbText').textContent = '全国';
+  if(state._agg) renderCountry(state._agg);
+}
+
+/* ---------------- 数据加载与刷新 ---------------- */
+async function loadTable(tableId){
+  $('loading').classList.remove('hidden');
+  try{
+    const table = await bitable.base.getTableById(tableId);
+    state.table = table;
+    state.fieldMetas = await table.getFieldMetaList();
+    fillRegionFieldOptions();
+    await refreshRecords();
+  }catch(e){
+    toast('读取表失败：'+e.message); console.error(e);
+  }finally{
+    $('loading').classList.add('hidden');
+  }
+}
+async function refreshRecords(){
+  if(!state.table) return;
+  $('loading').classList.remove('hidden');
+  try{
+    // 分页拉全部记录
+    const all=[]; let token=undefined;
+    for(let i=0;i<200;i++){
+      const resp = await state.table.getRecordsByPage({ pageSize:200, pageToken:token });
+      all.push(...resp.records);
+      if(!resp.hasMore) break;
+      token = resp.pageToken;
+    }
+    state.records = all;
+    state.regionMeta = state.fieldMetas.find(f=>f.id===$('regionSel').value) || null;
+    state.valueMeta  = state.fieldMetas.find(f=>f.id===$('valueSel').value) || null;
+    if(!state.regionMeta){ toast('请选择"区域字段"'); return; }
+    const agg = aggregate(state.records);
+    state._agg = agg;
+    $('hint').classList.add('hidden');
+    if(state.level==='province' && state.drillProvince){
+      renderProvince(state.drillProvince.adcode, state.drillProvince.name, agg);
+    }else{
+      renderCountry(agg);
+    }
+  }catch(e){
+    toast('读取记录失败：'+e.message); console.error(e);
+  }finally{
+    $('loading').classList.add('hidden');
+  }
+}
+
+/* ---------------- 下拉框填充 ---------------- */
+const REGION_TYPES = new Set([FieldType.Text, FieldType.SingleSelect, FieldType.MultiSelect, FieldType.Location, FieldType.Phone]);
+const VALUE_TYPES  = new Set([FieldType.Number, FieldType.Currency, FieldType.Progress, FieldType.Formula, FieldType.AutoNumber, FieldType.Rating]);
+
+function optionText(meta){
+  const tn = {1:'文本',2:'数字',3:'单选',4:'多选',5:'日期',7:'复选框',15:'链接',22:'地理位置',1005:'自动编号',99002:'进度',99003:'货币',20:'公式'}[meta.type]||('类型'+meta.type);
+  return `${meta.name}（${tn}）`;
+}
+function fillTableOptions(){
+  const sel=$('tableSel'); sel.innerHTML='';
+  state.tables.forEach(t=>{
+    const o=document.createElement('option'); o.value=t.id; o.textContent=t.name; sel.appendChild(o);
+  });
+}
+function fillRegionFieldOptions(){
+  const sel=$('regionSel'); sel.innerHTML='';
+  const cands = state.fieldMetas.filter(f=>REGION_TYPES.has(f.type));
+  cands.forEach(f=>{ const o=document.createElement('option'); o.value=f.id; o.textContent=optionText(f); sel.appendChild(o); });
+  // 优先默认"地理位置"字段，其次名字含 省/市/地址/区域 的
+  const loc = cands.find(f=>f.type===FieldType.Location);
+  const named = cands.find(f=>/省|市|地址|区域|地区|region|province|city/i.test(f.name));
+  sel.value = (loc||named||cands[0])?.id || '';
+
+  const vsel=$('valueSel'); vsel.innerHTML='<option value="">（按条数计数）</option>';
+  state.fieldMetas.filter(f=>VALUE_TYPES.has(f.type)).forEach(f=>{
+    const o=document.createElement('option'); o.value=f.id; o.textContent=optionText(f); vsel.appendChild(o);
+  });
+  // 默认选名字含 金额/数量/收入/业绩/销售额 的数字字段
+  const pickV = state.fieldMetas.find(f=>VALUE_TYPES.has(f.type) && /金额|数量|收入|业绩|销售|total|amount|value|count|num/i.test(f.name));
+  if(pickV) vsel.value = pickV.id;
+}
+
+/* ---------------- 初始化 ---------------- */
+async function init(){
+  try{
+    // 主题
+    try{ const theme = await bitable.bridge.getTheme?.(); if(theme==='DARK') document.body.setAttribute('data-theme','dark'); }catch(_){}
+    // 省别名
+    const cn = await fetch('data/cn.json').then(r=>r.json());
+    const {provByAd,provAlias} = buildProvinceAliases(cn);
+    state.names.provByAd = provByAd;
+    state.names.provAlias = provAlias;
+    state._cnGeo = cn;
+
+    // 表列表
+    const tables = await bitable.base.getTableList();
+    state.tables = tables;
+    fillTableOptions();
+
+    $('tableSel').onchange = (e)=>loadTable(e.target.value);
+    $('regionSel').onchange = ()=>refreshRecords();
+    $('valueSel').onchange = ()=>refreshRecords();
+    $('refreshBtn').onclick = ()=>refreshRecords();
+    $('backBtn').onclick = backToCountry;
+    window.addEventListener('resize', ()=>{ state.chart && state.chart.resize(); });
+
+    if(tables.length){
+      // 优先当前激活表
+      let active=null;
+      try{ const at=await bitable.base.getActiveTable(); active=at?.id; }catch(_){}
+      const first = tables.find(t=>t.id===active) || tables[0];
+      $('tableSel').value = first.id;
+      await loadTable(first.id);
+    }else{
+      $('hintText').textContent='当前多维表格没有数据表';
+    }
+  }catch(e){
+    console.error(e);
+    $('hintText').textContent='初始化失败：'+e.message;
+    $('loading').classList.add('hidden');
+  }
+}
+init();
+</script>
+</body>
+</html>
