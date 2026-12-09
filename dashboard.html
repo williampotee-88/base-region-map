@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>区域地图插件</title>
+<style>
+  :root{ --bg:#fff; --panel:#fff; --border:#e5e6eb; --text:#1d2129; --sub:#4e5969; --muted:#86909c; --brand:#1664ff; }
+  *{box-sizing:border-box;}
+  html,body{margin:0;height:100%;}
+  body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    color:var(--text);background:transparent;overflow:hidden;font-size:13px;}
+
+  /* 展示态 */
+  #view{position:absolute;inset:0;display:none;}
+  #chart{position:absolute;inset:0;}
+  #crumb{position:absolute;top:8px;left:10px;z-index:5;background:rgba(255,255,255,.92);
+    border:1px solid var(--border);border-radius:7px;padding:4px 9px;font-size:12px;color:var(--sub);
+    display:flex;gap:8px;align-items:center;box-shadow:0 1px 4px rgba(0,0,0,.08);}
+  #crumb .back{color:var(--brand);cursor:pointer;font-weight:600;display:none;}
+  #crumb .back.show{display:inline;}
+  #legend{position:absolute;right:10px;bottom:10px;z-index:5;background:rgba(255,255,255,.92);
+    border:1px solid var(--border);border-radius:7px;padding:7px 10px;font-size:11px;color:var(--sub);
+    box-shadow:0 1px 4px rgba(0,0,0,.08);}
+  #legend .bar{height:8px;border-radius:3px;margin:3px 0;width:110px;background:linear-gradient(90deg,#e8f3ff,#6aa1ff,#1664ff,#0e3fa8);}
+  #legend .row{display:flex;justify-content:space-between;color:var(--muted);}
+
+  /* 配置态：左预览 + 右表单340px */
+  #config{position:absolute;inset:0;display:none;}
+  .cfg-wrap{display:flex;height:100%;}
+  .cfg-preview{flex:1 1 auto;position:relative;min-width:0;}
+  .cfg-settings{flex:0 0 340px;border-left:1px solid var(--border);padding:16px 16px 70px;
+    overflow:auto;position:relative;background:var(--panel);}
+  .cfg-settings h3{margin:0 0 14px;font-size:14px;font-weight:600;}
+  .cfg-field{margin-bottom:14px;}
+  .cfg-field label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px;}
+  .cfg-settings select{width:100%;height:32px;border:1px solid var(--border);border-radius:6px;
+    padding:0 8px;font-size:13px;background:var(--bg);color:var(--text);outline:none;}
+  .cfg-settings select:focus{border-color:var(--brand);}
+  .cfg-foot{position:absolute;left:0;right:0;bottom:0;height:70px;padding:14px 16px;
+    border-top:1px solid var(--border);background:var(--panel);}
+  .cfg-foot button{width:100%;height:40px;border:none;border-radius:8px;background:var(--brand);
+    color:#fff;font-size:14px;font-weight:600;cursor:pointer;}
+  .cfg-foot button:hover{opacity:.92;}
+  .cfg-foot button:disabled{opacity:.5;cursor:not-allowed;}
+  #cfgChart{position:absolute;inset:0;}
+  .empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    color:var(--muted);font-size:13px;flex-direction:column;gap:8px;}
+  .empty .big{font-size:30px;opacity:.4;}
+</style>
+</head>
+<body>
+  <div id="fatal" style="display:none;position:fixed;inset:0;z-index:999;background:#fff;color:#d83931;
+    font-family:monospace;font-size:12px;padding:16px;white-space:pre-wrap;overflow:auto;"></div>
+  <!-- 展示态 -->
+  <div id="view">
+    <div id="chart"></div>
+    <div id="crumb"><span class="back" id="backBtn">‹ 返回全国</span><span id="crumbText">全国</span></div>
+    <div id="legend" style="display:none;">
+      <div id="legendTitle" style="font-weight:600;color:var(--text);margin-bottom:2px;">数值</div>
+      <div class="bar"></div>
+      <div class="row"><span id="lmin">0</span><span id="lmax">0</span></div>
+    </div>
+  </div>
+
+  <!-- 配置态 -->
+  <div id="config">
+    <div class="cfg-wrap">
+      <div class="cfg-preview">
+        <div id="cfgChart"></div>
+        <div class="empty" id="cfgEmpty"><div class="big">🗺️</div><div>选择区域字段后预览地图</div></div>
+      </div>
+      <div class="cfg-settings">
+        <h3>地图配置</h3>
+        <div class="cfg-field"><label>数据表</label><select id="selTable"></select></div>
+        <div class="cfg-field"><label>区域字段（省/市/地址/地理位置）</label><select id="selRegion"></select></div>
+        <div class="cfg-field"><label>数值字段（不选=按条数计数）</label><select id="selValue"></select></div>
+        <div class="cfg-field"><label>聚合方式</label><select id="selRollup">
+          <option value="SUM">求和</option><option value="AVERAGE">平均值</option>
+          <option value="MAX">最大值</option><option value="MIN">最小值</option>
+        </select></div>
+        <div class="cfg-foot"><button id="okBtn" disabled>确定</button></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  // 独立兜底：module 加载/执行失败时也能显示错误，避免白屏
+  window.__fatal = function(msg){
+    var f=document.getElementById('fatal');
+    if(!f) return;
+    f.style.display='block';
+    f.textContent += (f.textContent?'\n':'')+msg;
+  };
+  window.addEventListener('error', function(e){
+    var url = (e.target && (e.target.src||e.target.href)) || e.filename || '';
+    window.__fatal('加载错误, 资源: '+(url||'(未知)')+' | msg='+(e.message||''));
+  }, true);
+  window.addEventListener('unhandledrejection', function(e){
+    window.__fatal('Promise 错误: '+(e.reason&&(e.reason.stack||e.reason.message||e.reason)));
+  });
+  // 10 秒后若模块仍未启动，提示
+  window.__booted=false;
+  setTimeout(function(){ if(!window.__booted) window.__fatal('模块加载超时（网络较慢，SDK/echarts 未加载完），请再等等或刷新'); }, 30000);
+</script>
+<script>
+  // 健壮的 echarts 加载：依次尝试多个源，任一成功即止
+  window.__echartsReady = (function(){
+    var sources = [
+      'https://registry.npmmirror.com/echarts/5.4.3/files/dist/echarts.min.js',
+      'https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js',
+      'vendor/echarts.min.js'
+    ];
+    return new Promise(function(resolve, reject){
+      var i = 0;
+      function tryNext(){
+        if(window.echarts) return resolve(window.echarts);
+        if(i >= sources.length) return reject(new Error('echarts 全部源加载失败'));
+        var url = sources[i++];
+        var s = document.createElement('script');
+        s.src = url;
+        s.async = true;
+        s.onload = function(){ if(window.echarts) resolve(window.echarts); else tryNext(); };
+        s.onerror = function(){ tryNext(); };
+        document.head.appendChild(s);
+      }
+      tryNext();
+    });
+  })();
+</script>
+<script type="module">
+import { dashboard, bitable, FieldType, DashboardState, GroupMode } from 'https://cdn.jsdelivr.net/npm/@lark-base-open/js-sdk@1.0.2/dist/index.mjs';
+
+const $ = id => document.getElementById(id);
+const fatal = (msg)=> window.__fatal ? window.__fatal(msg) : console.error(msg);
+const state = {
+  mode: null,           // 'config' | 'view'
+  config: null,         // {dataConditions, customConfig}
+  tables: [],
+  curTableId: null,
+  curTableName: null,
+  regionField: null,
+  valueField: null,
+  rollup: 'SUM',
+  names: { provByAd:{}, provAlias:{} },
+  provinceGeo: {},
+  chart: null, cfgChart: null,
+  level: 'country', drillProv: null,
+  lastData: null,       // 缓存 IData
+};
+
+const REGION_TYPES = new Set([FieldType.Text, FieldType.SingleSelect, FieldType.MultiSelect, FieldType.Location, FieldType.Phone]);
+const VALUE_TYPES  = new Set([FieldType.Number, FieldType.Currency, FieldType.Progress, FieldType.Formula, FieldType.AutoNumber, FieldType.Rating]);
+
+/* ---------- 名称归一化 ---------- */
+function shortName(name){
+  if(!name) return '';
+  let s=String(name).trim();
+  s=s.replace(/(特别行政区|自治区|自治州|自治县|地区|林区|盟|省|市|县|区)$/,'');
+  s=s.replace(/(壮族|回族|维吾尔|藏族|彝族|苗族|侗族|白族|傣族|哈尼族|傈僳族|布依族|土家族|朝鲜族|蒙古族|哈萨克|柯尔克孜)+$/,'');
+  return s||String(name).trim();
+}
+function buildAliases(cn){
+  const byAd={}, alias={};
+  for(const f of cn.features){
+    const p=f.properties; if(!p.name||!p.adcode) continue;
+    const ad=String(p.adcode); if(ad.length!==6) continue;
+    byAd[ad]=p.name; alias[p.name]=ad; alias[shortName(p.name)]=ad;
+  }
+  const extra={北京:'110000',上海:'310000',天津:'120000',重庆:'500000',内蒙古:'150000',广西:'450000',西藏:'540000',宁夏:'640000',新疆:'650000',香港:'810000',澳门:'820000',台湾:'710000'};
+  for(const k in extra){ if(!alias[k]) alias[k]=extra[k]; }
+  return {provByAd:byAd, provAlias:alias};
+}
+// 把一个区域文本/地理位置 映射到 {provAd, cityName}
+function resolveRegionValue(val){
+  if(val===null||val===undefined) return null;
+  // IDataItem: {value, text}
+  const text = (val.text!=null? val.text : (val.value!=null? String(val.value):''));
+  if(!text) return null;
+  let provAd=null;
+  const aliases=Object.keys(state.names.provAlias).sort((a,b)=>b.length-a.length);
+  for(const a of aliases){ if(a && text.includes(a)){ provAd=state.names.provAlias[a]; break; } }
+  const m=text.match(/[一-龥]{2,}(市|地区|自治州|盟)/);
+  return provAd? {provAd, cityName:m?m[0]:''} : null;
+}
+
+/* ---------- 聚合 IData -> 省/市求和 ---------- */
+// IData = IDataItem[][]：每行 = [区域item, 数值item?]
+function aggregateData(data){
+  const provSum={}, citySum={};
+  let total=0, matched=0;
+  if(!data || !data.length) return {provSum,citySum,total,matched,count:0};
+  for(const row of data){
+    if(!row || !row.length) continue;
+    const regItem = row[0];           // 第一个字段=区域
+    const numItem = row[1];           // 第二个字段=数值（可能没有）
+    const reg = resolveRegionValue(regItem);
+    if(!reg) continue;
+    matched++;
+    let val = 1;
+    if(numItem){ val = (typeof numItem.value==='number')? numItem.value : (parseFloat(String(numItem.value??numItem.text??'').replace(/[^0-9.\-]/g,''))||0); }
+    total+=val;
+    provSum[reg.provAd]=(provSum[reg.provAd]||0)+val;
+    if(reg.cityName){
+      const key=state.names.provByAd[reg.provAd]||reg.provAd;
+      citySum[key]=citySum[key]||{};
+      citySum[key][reg.cityName]=(citySum[key][reg.cityName]||0)+val;
+    }
+  }
+  return {provSum,citySum,total,matched,count:data.length};
+}
+
+/* ---------- ECharts 渲染 ---------- */
+function waitEcharts(timeoutMs){
+  const p = window.__echartsReady || Promise.resolve(window.echarts);
+  return Promise.race([
+    p,
+    new Promise((_,rej)=>setTimeout(()=>rej(new Error('echarts 加载超时')), timeoutMs))
+  ]);
+}
+async function renderMap(domEl, agg, chartKey){
+  try{ await waitEcharts(30000); }
+  catch(e){ fatal('地图库加载失败: '+e.message); return false; }
+  const ec = window.echarts;
+  let chart = state[chartKey];
+  if(!chart){ chart = ec.init(domEl); state[chartKey]=chart; }
+  if(!agg || !Object.keys(agg.provSum).length){
+    chart.clear(); return false;
+  }
+  const data = Object.entries(agg.provSum).map(([ad,v])=>({name:state.names.provByAd[ad]||ad, value:v, adcode:ad}));
+  const vals = data.map(d=>d.value);
+  const min=Math.min(...vals), max=Math.max(...vals);
+  const draw = (geo)=>{
+    if(!ec.getMap('china')) ec.registerMap('china', geo);
+    chart.setOption({
+      backgroundColor:'transparent',
+      tooltip:{trigger:'item', formatter:p=>{ const d=p.data; return d? `<b>${p.name}</b><br/>${(+d.value).toLocaleString()}` : p.name+'<br/>无数据'; }},
+      visualMap:{show:false,min,max,inRange:{color:['#e8f3ff','#6aa1ff','#1664ff','#0e3fa8']}},
+      series:[{type:'map',map:'china',roam:true,zoom:1.15,label:{show:false},
+        itemStyle:{areaColor:'#eef1f5',borderColor:'#c9cdd4'},
+        emphasis:{label:{show:true},itemStyle:{areaColor:'#ffd591'}},
+        data}]
+    }, true);
+    if(chartKey==='chart'){
+      chart.off('click');
+      chart.on('click', p=>{ if(p.data&&p.data.adcode) drillTo(p.data.adcode,p.name); });
+    }
+  };
+  // 复用 init 已加载的 cnGeo，避免重复拉 582KB；未就绪则等待
+  if(state.cnGeo){ draw(state.cnGeo); }
+  else if(state.namesReady){ state.namesReady.then(()=>{ if(state.cnGeo) draw(state.cnGeo); }); }
+  else { fetch('data/cn.json').then(r=>r.json()).then(geo=>{ state.cnGeo=geo; draw(geo); }); }
+  return true;
+}
+function drillTo(adcode,name){
+  state.level='province'; state.drillProv={adcode,name};
+  const agg=state.lastAgg; if(!agg) return;
+  const cityMap=agg.citySum[name]||{};
+  const data=Object.entries(cityMap).map(([n,v])=>({name:n,value:v}));
+  const chart=state.chart;
+  $('crumbText').textContent=name+' · 地市'; $('backBtn').classList.add('show');
+  const load = state.provinceGeo[adcode] ? Promise.resolve(state.provinceGeo[adcode])
+    : fetch(`data/provinces/${adcode}.json`).then(r=>{ if(!r.ok) throw 0; return r.json(); });
+  load.then(geo=>{
+    state.provinceGeo[adcode]=geo;
+    const geoName={}; for(const f of geo.features){ const nm=f.properties&&f.properties.name; if(nm) geoName[shortName(nm)]=nm; }
+    const aligned=data.map(d=>({...d, name:geoName[shortName(d.name)]||d.name}));
+    if(!window.echarts.getMap('prov_'+adcode)) window.echarts.registerMap('prov_'+adcode, geo);
+    const vals=aligned.map(d=>d.value); const min=Math.min(...vals),max=Math.max(...vals);
+    chart.setOption({backgroundColor:'transparent',
+      tooltip:{trigger:'item',formatter:p=>{const d=p.data;return d?`<b>${p.name}</b><br/>${(+d.value).toLocaleString()}`:p.name;}},
+      visualMap:{show:false,min,max,inRange:{color:['#e8f3ff','#6aa1ff','#1664ff','#0e3fa8']}},
+      series:[{type:'map',map:'prov_'+adcode,roam:true,zoom:1.1,label:{show:true,fontSize:10,color:'#4e5969'},
+        itemStyle:{areaColor:'#eef1f5',borderColor:'#c9cdd4'},emphasis:{itemStyle:{areaColor:'#ffd591'}},data:aligned}]
+    }, true);
+    updateLegend(min,max);
+  }).catch(()=>{ $('crumbText').textContent=name; /* 无地市数据，保留省级 */ });
+}
+function backToCountry(){
+  state.level='country'; state.drillProv=null;
+  $('backBtn').classList.remove('show'); $('crumbText').textContent='全国';
+  if(state.lastAgg) renderMap($('chart'), state.lastAgg, 'chart');
+}
+function updateLegend(min,max){
+  $('legend').style.display='block';
+  const fmt=n=> n>=10000?(n/10000).toFixed(1)+'万':Math.round(n).toLocaleString();
+  $('lmin').textContent=fmt(min); $('lmax').textContent=fmt(max);
+}
+
+/* ---------- 读取维度数据 ---------- */
+function makeDataCondition(tableId, regionFid, valueFid, rollup){
+  const cond = {
+    tableId,
+    dataRange: { type: 'ALL' },             // SourceType.ALL
+    groups: [{ fieldId: regionFid, mode: 'integrated' }],   // GroupMode.INTEGRATED
+    series: valueFid ? [{ fieldId: valueFid, rollup }] : 'COUNTA',
+  };
+  return cond;
+}
+async function fetchPreview(cond){
+  try { return await dashboard.getPreviewData(cond); }
+  catch(e){ fatal('预览数据失败: '+(e && (e.message||JSON.stringify(e)))); return null; }
+}
+
+/* ---------- 配置态 ---------- */
+async function enterConfig(initConfig){
+  state.mode='config';
+  $('config').style.display='block'; $('view').style.display='none';
+  // 表（带超时，避免卡死白屏）
+  const withTimeout=(p,ms,tag)=>Promise.race([p, new Promise((_,rej)=>setTimeout(()=>rej(new Error(tag+' 超时')),ms))]);
+  // 优先用 getTableMetaList() 直接拿 {id,name}；fallback 到 getTableList()+getMeta()
+  let metas = [];
+  try {
+    metas = await withTimeout(bitable.base.getTableMetaList(), 8000, '获取数据表列表');
+  } catch(e) {
+    try {
+      const tables = await withTimeout(bitable.base.getTableList(), 8000, '获取数据表列表');
+      for(const t of tables){ try{ const m=await t.getMeta(); if(m&&m.id) metas.push(m); }catch(_){} }
+    } catch(e2){ fatal('获取数据表失败: '+e2.message); return; }
+  }
+  if(!metas || !metas.length){ fatal('当前 Base 没有数据表'); return; }
+  const selT=$('selTable'); selT.innerHTML='';
+  for(const m of metas){ if(!m.id) continue; const o=document.createElement('option'); o.value=m.id; o.textContent=m.name||m.id; selT.appendChild(o); }
+  if(!selT.options.length){ fatal('未读取到任何数据表'); return; }
+  const cond0 = initConfig && initConfig.dataConditions && initConfig.dataConditions[0];
+  if(cond0 && cond0.tableId) selT.value=cond0.tableId;
+
+  selT.onchange = ()=>loadFieldsForConfig();
+  $('selRegion').onchange = ()=>onConfigChange();
+  $('selValue').onchange = ()=>onConfigChange();
+  $('selRollup').onchange = ()=>onConfigChange();
+  $('okBtn').onclick = doSaveConfig;
+
+  await loadFieldsForConfig(cond0);
+  onConfigChange();
+}
+async function loadFieldsForConfig(cond0){
+  const tableId = $('selTable').value;
+  state.curTableId = tableId;
+  const table = await bitable.base.getTableById(tableId);
+  state.curTableName = await table.getName();
+  const metas = await table.getFieldMetaList();
+  const regionCands = metas.filter(f=>REGION_TYPES.has(f.type));
+  const valueCands = metas.filter(f=>VALUE_TYPES.has(f.type));
+
+  const selR=$('selRegion'); selR.innerHTML='';
+  regionCands.forEach(f=>{ const o=document.createElement('option'); o.value=f.id; o.textContent=f.name; selR.appendChild(o); });
+  const selV=$('selValue'); selV.innerHTML='<option value="">（按条数计数）</option>';
+  valueCands.forEach(f=>{ const o=document.createElement('option'); o.value=f.id; o.textContent=f.name; selV.appendChild(o); });
+
+  // 预填：从已有配置恢复
+  if(cond0){
+    if(cond0.groups && cond0.groups[0]) selR.value=cond0.groups[0].fieldId;
+    if(cond0.series && cond0.series!=='COUNTA' && cond0.series[0]){ selV.value=cond0.series[0].fieldId; $('selRollup').value=cond0.series[0].rollup||'SUM'; }
+    else selV.value='';
+  }
+  // 智能默认
+  if(!selR.value){
+    const loc=regionCands.find(f=>f.type===FieldType.Location) || regionCands.find(f=>/省|市|地址|区域|地区/.test(f.name));
+    if(loc) selR.value=loc.id;
+  }
+  if(!cond0 || !cond0.series || cond0.series==='COUNTA'){
+    const v=valueCands.find(f=>/金额|数量|收入|业绩|销售额|total|amount|value|count/i.test(f.name));
+    if(v && !selV.value) selV.value=v.id;
+  }
+}
+async function onConfigChange(){
+  const tableId=$('selTable').value, regionFid=$('selRegion').value, valueFid=$('selValue').value, rollup=$('selRollup').value;
+  state.regionField=regionFid; state.valueField=valueFid||null; state.rollup=rollup;
+  $('okBtn').disabled = !(tableId && regionFid);
+  if(!regionFid) return;
+  if(state.namesReady){ try{ await state.namesReady; }catch(e){} }   // 等省份别名就绪
+  const cond = makeDataCondition(tableId, regionFid, valueFid||null, rollup);
+  const data = await fetchPreview(cond);
+  const agg = aggregateData(data);
+  if(Object.keys(agg.provSum).length){
+    $('cfgEmpty').style.display='none';
+    await renderMap($('cfgChart'), agg, 'cfgChart');
+  } else {
+    $('cfgEmpty').style.display='flex';
+    state.cfgChart && state.cfgChart.clear();
+  }
+}
+async function doSaveConfig(){
+  const tableId=$('selTable').value, regionFid=$('selRegion').value, valueFid=$('selValue').value||null, rollup=$('selRollup').value;
+  const cond = makeDataCondition(tableId, regionFid, valueFid, rollup);
+  const config = { dataConditions:[cond], customConfig:{ valueName: valueFid? $('selValue').selectedOptions[0].text : '记录数', rollup } };
+  $('okBtn').disabled=true; $('okBtn').textContent='保存中…';
+  try {
+    const r = await dashboard.saveConfig(config);
+    $('okBtn').textContent='已保存';
+    if(r===false) fatal('saveConfig 返回 false（配置未通过校验）');
+    else fatal('✓ 保存成功');
+  } catch(e){
+    fatal('saveConfig 异常: '+(e && (e.stack||e.message||JSON.stringify(e))));
+  }
+  $('okBtn').disabled=false;
+  setTimeout(()=>{ $('okBtn').textContent='确定'; }, 1500);
+}
+
+/* ---------- 展示态 ---------- */
+async function enterView(){
+  state.mode='view';
+  $('view').style.display='block'; $('config').style.display='none';
+  $('backBtn').onclick=backToCountry;
+  if(state.namesReady){ try{ await state.namesReady; }catch(e){} }   // 等省份别名就绪
+  let data=null, config=null;
+  try { config = await dashboard.getConfig(); } catch(e){}
+  try { data = await dashboard.getData(); } catch(e){ console.error('getData',e); }
+  state.config=config;
+  const agg=aggregateData(data);
+  state.lastAgg=agg;
+  if(Object.keys(agg.provSum).length){
+    const ok=await renderMap($('chart'), agg, 'chart');
+    await new Promise(r=>setTimeout(r,150));
+    const vals=Object.values(agg.provSum);
+    updateLegend(Math.min(...vals),Math.max(...vals));
+    try{ await dashboard.setRendered(); }catch(e){}
+  } else {
+    // 无数据提示
+    const c=state.chart||window.echarts.init($('chart')); state.chart=c;
+    c.clear();
+    $('crumbText').textContent='暂无数据';
+  }
+  // 数据变更监听
+  try{ dashboard.onDataChange(async ()=>{ const d=await dashboard.getData(); state.lastAgg=aggregateData(d); renderMap($('chart'),state.lastAgg,'chart'); }); }catch(e){}
+}
+
+/* ---------- 初始化 ---------- */
+async function init(){
+  window.__booted=true;
+  // 先立刻显示对应界面，避免依赖失败时白屏
+  let st='Create';
+  try{ st = dashboard.state || 'Create'; }catch(e){}
+  const isView = (st===DashboardState.View || st===DashboardState.FullScreen);
+  document.getElementById(isView?'view':'config').style.display='block';
+
+  // 省份别名：后台异步加载，不阻塞界面；渲染前确保已就绪
+  state.namesReady = fetch('data/cn.json').then(r=>r.json()).then(cn=>{ const a=buildAliases(cn); state.names=a; state.cnGeo=cn; return cn; })
+    .catch(e=>{ fatal('加载地图数据失败(稍后重试): '+e.message); throw e; });
+
+  // 主题（可失败，不阻塞）
+  dashboard.getTheme().catch(()=>{});
+
+  if(isView){
+    try{ await enterView(); }catch(e){ fatal('展示态渲染失败: '+(e.stack||e.message)); }
+  } else {
+    let cfg=null; try{ cfg=await dashboard.getConfig(); }catch(e){}
+    try{ await enterConfig(cfg); }catch(e){ fatal('配置态渲染失败: '+(e.stack||e.message)); }
+  }
+  window.addEventListener('resize', ()=>{ state.chart&&state.chart.resize(); state.cfgChart&&state.cfgChart.resize(); });
+}
+init().catch(e=>fatal('init 异常: '+(e.stack||e.message)));
+</script>
+</body>
+</html>
