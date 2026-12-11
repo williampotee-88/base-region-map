@@ -69,6 +69,10 @@
     text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 2px #fff,0 0 2px #fff;}
   .map-label *{pointer-events:none;}
   .leaflet-marker-pane .map-label-wrap,.leaflet-marker-icon.map-label-wrap{pointer-events:none !important;}
+  /* 深色底图：标签文字反白、描边加深 */
+  .dark-base .map-label{color:#f2f3f5;text-shadow:0 0 3px #000,0 0 3px #000,0 0 2px #000;}
+  .dark-base .map-label .num{background:rgba(22,100,255,.95);}
+  .dark-base .map-label .num.zero{background:rgba(120,130,140,.55);}
   .map-label .nm{font-weight:600;}
   .map-label .num{display:inline-block;margin-top:1px;padding:0 4px;border-radius:4px;
     background:rgba(22,100,255,.88);color:#fff;font-weight:600;font-size:11px;text-shadow:none;}
@@ -121,6 +125,14 @@
         <div class="cfg-field"><label>标记/填色主色</label>
           <div class="cfg-color-row"><input type="color" id="selColor" value="#1664ff" /><span class="hint">用于点位与区域色阶</span></div>
         </div>
+        <div class="cfg-field"><label>标签</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--text);margin:0;">
+            <input type="checkbox" id="chkLabels" checked /> 显示数值标签
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--text);margin:6px 0 0;">
+            <input type="checkbox" id="chkOverlap" /> 允许标签重叠（默认自动避让）
+          </label>
+        </div>
         <div class="cfg-foot"><button id="okBtn" disabled>确定</button></div>
       </div>
     </div>
@@ -157,6 +169,7 @@ const state = {
   tables:[], curTableId:null, curTableName:null,
   regionField:null, valueField:null, rollup:'SUM',
   layerType:'region', baseStyle:'standard', color:'#1664ff',
+  showLabels:true, allowLabelOverlap:false,
   names:{provByAd:{},provAlias:{}}, cnGeo:null, namesReady:null,
   provinceGeo:{},
   maps:{ map:null, cfgMap:null },      // 两个 Leaflet 实例
@@ -298,9 +311,28 @@ function ensureMap(mapKey){
   if(!m){
     m = L.map(el, { zoomControl:true, attributionControl:false, center:[35.5,104.0], zoom:4, minZoom:3, maxZoom:12, preferCanvas:true });
     state.maps[mapKey]=m;
+    // 缩放结束后重算标签（碰撞检测依赖当前像素位置）
+    m.on('zoomend', ()=>{
+      const ls=state.layerState[mapKey];
+      if(ls && ls.labelsCtx){ refreshLabels(mapKey); }
+    });
   }
   return m;
 }
+
+// 保存最近一次渲染上下文，供缩放后重算标签
+function saveLabelsCtx(mapKey, geo, featVal, isCountry){
+  const ls=state.layerState[mapKey]=state.layerState[mapKey]||{};
+  ls.labelsCtx={ geo, featVal, isCountry };
+}
+function refreshLabels(mapKey){
+  const m=state.maps[mapKey], ls=state.layerState[mapKey];
+  if(!m||!ls||!ls.labelsCtx) return;
+  if(ls.labels){ m.removeLayer(ls.labels); ls.labels=null; }
+  const { geo, featVal, isCountry }=ls.labelsCtx;
+  ls.labels=makeValueLabels(geo, featVal, m, isCountry);
+}
+
 function setBase(mapKey, style){
   const m=ensureMap(mapKey);
   const ls=state.layerState[mapKey]=state.layerState[mapKey]||{};
@@ -382,6 +414,7 @@ async function drawMap(mapKey, agg, opts){
     }).addTo(m);
     ls.geo=layer;
     // 常驻标签：省级显示省名+总数值；地市级显示市名+数值
+    saveLabelsCtx(mapKey, geo, featVal, !drill);
     ls.labels=makeValueLabels(geo, featVal, m, !drill);
     fitGeo(m, geo);
   }
@@ -414,6 +447,7 @@ async function drawMap(mapKey, agg, opts){
     }
     group.addTo(m);
     ls.marker=group;
+    saveLabelsCtx(mapKey, geo, featVal, !drill);
     ls.labels=makeValueLabels(geo, featVal, m, !drill);
     fitGeo(m, geo);
   }
@@ -428,28 +462,55 @@ async function drawMap(mapKey, agg, opts){
 // isCountry=true 时：只标注有数据的省，用简称，避免全国视图过于拥挤
 function makeValueLabels(geo, featVal, m, isCountry){
   const group=L.layerGroup();
+  if(!state.showLabels){ group.addTo(m); return group; }   // 关闭标签
   const feats=geo.features;
-  // 估算特征在地图上的像素间距，决定是否紧凑字型
+  const allowOverlap = !!state.allowLabelOverlap;   // 配置项：允许标签重叠则关闭碰撞检测
+  const zoom = m.getZoom();
+  // 估算特征间距，决定紧凑字型
   let dense=false;
+  const pts=[];
   try{
-    const pts=[];
-    for(const f of feats){ const c=f.properties.center||f.properties.centroid; if(c) pts.push(m.latLngToLayerPoint([c[1],c[0]])); }
-    if(pts.length>3){
-      let minD=Infinity;
-      for(let i=0;i<pts.length;i++)for(let j=i+1;j<pts.length;j++){ const dx=pts[i].x-pts[j].x,dy=pts[i].y-pts[j].y,d=Math.hypot(dx,dy); if(d>0&&d<minD) minD=d; }
-      dense = minD < 46;
-    }
+    for(const f of feats){ const c=f.properties.center||f.properties.centroid; if(c) pts.push({c, pt:m.latLngToLayerPoint([c[1],c[0]])}); }
   }catch(e){}
+  if(pts.length>3){
+    let minD=Infinity;
+    for(let i=0;i<pts.length;i++)for(let j=i+1;j<pts.length;j++){ const d=Math.hypot(pts[i].pt.x-pts[j].pt.x, pts[i].pt.y-pts[j].pt.y); if(d>0&&d<minD) minD=d; }
+    dense = minD < 42 || m.getZoom() < 4;
+  }
   const compact = dense ? 'compact' : '';
-  for(const f of feats){
-    const c=f.properties.center||f.properties.centroid; if(!c) continue;
+
+  // 排序：数值大的优先放置（碰撞时优先保留重要标签），无数据省在最后
+  const list = feats.map(f=>{
+    const c=f.properties.center||f.properties.centroid;
     const nm=f.properties.name; const v=featVal[nm]||0;
-    // 全国视图：无数据的省不标注，避免拥挤；地市视图：全部标注（含0）
+    return {nm, v, c};
+  }).filter(x=>x.c).sort((a,b)=> b.v - a.v);
+
+  // 估算标签占位尺寸（px），用于碰撞检测
+  const estW = (nm, v)=>{ const t=shortName(nm).length* (compact?11:13) + String(fmtNum(v)).length*(compact?7:8) + 10; return Math.min(t, 120); };
+  const estH = compact ? 26 : 30;
+  const placed = [];   // 已放置标签的矩形 {x,y,w,h}
+
+  for(const item of list){
+    const nm=item.nm, v=item.v;
+    // 全国视图：无数据省不标注（避免拥挤）；地市视图：全部标注
     if(isCountry && v<=0) continue;
-    const label = isCountry ? shortName(nm) : nm;
+    const label = (isCountry && v>0) ? shortName(nm) : nm;
+    let pt;
+    try{ pt = m.latLngToLayerPoint([item.c[1], item.c[0]]); }catch(e){ continue; }
+    const w = estW(nm, v), h = estH;
+    const rect = { x: pt.x - w/2, y: pt.y - h/2, w, h };
+    if(!allowOverlap){
+      let hit=false;
+      for(const r of placed){
+        if(!(rect.x+rect.w < r.x || r.x+r.w < rect.x || rect.y+rect.h < r.y || r.y+r.h < rect.y)){ hit=true; break; }
+      }
+      if(hit) continue;   // 碰撞则跳过该标签（官方默认行为：不允许重叠）
+    }
+    placed.push(rect);
     const html = `<div class="nm">${label}</div><div class="num">${fmtNum(v)}</div>`;
     const icon=L.divIcon({ className:'map-label '+compact, html, iconSize:null, iconAnchor:[0,0] });
-    const mk=L.marker([c[1],c[0]], { icon, interactive:false, keyboard:false, zIndexOffset:-100 });
+    const mk=L.marker([item.c[1],item.c[0]], { icon, interactive:false, keyboard:false, zIndexOffset:-100 });
     group.addLayer(mk);
   }
   group.addTo(m);
@@ -535,9 +596,12 @@ async function enterConfig(initConfig){
   if(cc.layerType) $('selLayerType').value=cc.layerType;
   if(cc.baseStyle) $('selBase').value=cc.baseStyle;
   if(cc.color) $('selColor').value=cc.color;
+  $('chkLabels').checked = (cc.showLabels!==false);   // 默认开
+  $('chkOverlap').checked = !!cc.allowLabelOverlap;    // 默认关
 
   selT.onchange=()=>loadFieldsForConfig();
   ['selRegion','selValue','selRollup','selLayerType','selBase','selColor'].forEach(id=>{ $(id).onchange=()=>onConfigChange(); });
+  ['chkLabels','chkOverlap'].forEach(id=>{ $(id).onchange=()=>onConfigChange(); });
   $('okBtn').onclick=doSaveConfig;
 
   await loadFieldsForConfig(cond0);
@@ -564,6 +628,7 @@ async function onConfigChange(){
   const tableId=$('selTable').value, regionFid=$('selRegion').value, valueFid=$('selValue').value, rollup=$('selRollup').value;
   state.regionField=regionFid; state.valueField=valueFid||null; state.rollup=rollup;
   state.layerType=$('selLayerType').value; state.baseStyle=$('selBase').value; state.color=$('selColor').value;
+  state.showLabels=$('chkLabels').checked; state.allowLabelOverlap=$('chkOverlap').checked;
   $('okBtn').disabled=!(tableId&&regionFid);
   // 底图即时切换
   setBase('cfgMap', state.baseStyle);
@@ -584,7 +649,8 @@ async function doSaveConfig(){
   const cond=makeDataCondition(tableId,regionFid,valueFid,rollup);
   const config={ dataConditions:[cond], customConfig:{
     valueName: valueFid? $('selValue').selectedOptions[0].text : '记录数',
-    rollup, layerType:$('selLayerType').value, baseStyle:$('selBase').value, color:$('selColor').value
+    rollup, layerType:$('selLayerType').value, baseStyle:$('selBase').value, color:$('selColor').value,
+    showLabels:$('chkLabels').checked, allowLabelOverlap:$('chkOverlap').checked
   }};
   $('okBtn').disabled=true; $('okBtn').textContent='保存中…';
   try{ const r=await dashboard.saveConfig(config); $('okBtn').textContent='已保存'; if(r===false) fatal('saveConfig 返回 false'); else fatal('✓ 保存成功'); }
@@ -605,6 +671,7 @@ async function enterView(){
   try{ data=await dashboard.getData(); }catch(e){ console.error('getData',e); }
   const cc=(config&&config.customConfig)||{};
   state.layerType=cc.layerType||'region'; state.baseStyle=cc.baseStyle||'standard'; state.color=cc.color||'#1664ff';
+  state.showLabels=(cc.showLabels!==false); state.allowLabelOverlap=!!cc.allowLabelOverlap;
   setBase('map', state.baseStyle);
 
   const agg=aggregateData(data); state.lastAgg=agg;
