@@ -107,7 +107,8 @@
       <div class="cfg-settings">
         <h3>地图配置</h3>
         <div class="cfg-field"><label>数据表</label><select id="selTable"></select></div>
-        <div class="cfg-field"><label>区域字段（省/市/地址/地理位置）</label><select id="selRegion"></select></div>
+        <div class="cfg-field"><label>省份/区域字段（省/地址/地理位置）</label><select id="selRegion"></select></div>
+        <div class="cfg-field"><label>城市字段（可选，城市单独成列时选它可精确到地市）</label><select id="selCity"></select></div>
         <div class="cfg-field"><label>数值字段（不选=按条数计数）</label><select id="selValue"></select></div>
         <div class="cfg-field"><label>聚合方式</label><select id="selRollup">
           <option value="SUM">求和</option><option value="AVERAGE">平均值</option>
@@ -167,7 +168,7 @@ const L = window.L;
 const state = {
   mode:null, config:null,
   tables:[], curTableId:null, curTableName:null,
-  regionField:null, valueField:null, rollup:'SUM',
+  regionField:null, cityField:null, valueField:null, rollup:'SUM',
   layerType:'region', baseStyle:'standard', color:'#1664ff',
   showLabels:true, allowLabelOverlap:false,
   names:{provByAd:{},provAlias:{}}, cnGeo:null, namesReady:null,
@@ -257,22 +258,57 @@ function matchCityName(text, provAd){
 }
 
 /* ============ 聚合 ============ */
+// data 每行: [区域列, (城市列), (数值列)] —— 城市列存在时索引顺延
 function aggregateData(data){
   const provSum={}, citySum={}, distSum={}; let total=0, matched=0;
   if(!data||!data.length) return {provSum,citySum,distSum,total,matched,count:0};
+  const hasCity = !!state.cityField;
+  const valIdx = hasCity ? 2 : 1;
   for(const row of data){
     if(!row||!row.length) continue;
+    // 区域列：解析省（若该列本身也含市信息，reg.cityName 作为兜底城市）
     const reg=resolveRegionValue(row[0]); if(!reg) continue;
     matched++;
+    // 独立城市列：取该列文本，优先作为城市名
+    let cityName = reg.cityName;
+    if(hasCity){
+      const cv = cityCellText(row[1]);
+      if(cv) cityName = cv;
+    }
     let val=1;
-    if(row[1]){ val=(typeof row[1].value==='number')?row[1].value:(parseFloat(String(row[1].value??row[1].text??'').replace(/[^0-9.\-]/g,''))||0); }
+    const cell=row[valIdx];
+    if(cell){ val=(typeof cell==='number')?cell:(typeof cell.value==='number'?cell.value:(parseFloat(String(cell.value??cell.text??'').replace(/[^0-9.\-]/g,''))||0)); }
     total+=val;
     provSum[reg.provAd]=(provSum[reg.provAd]||0)+val;
     const k=state.names.provByAd[reg.provAd]||reg.provAd;
-    if(reg.cityName){ citySum[k]=citySum[k]||{}; citySum[k][reg.cityName]=(citySum[k][reg.cityName]||0)+val; }
+    // 城市名归一：与 geo 地市全称对齐（"深圳" -> "深圳市"）
+    const cityNorm = cityName ? normalizeCityName(cityName, reg.provAd) : '';
+    if(cityNorm){ citySum[k]=citySum[k]||{}; citySum[k][cityNorm]=(citySum[k][cityNorm]||0)+val; }
     if(reg.adName){ distSum[k]=distSum[k]||{}; distSum[k][reg.adName]=(distSum[k][reg.adName]||0)+val; }
   }
   return {provSum,citySum,distSum,total,matched,count:data.length};
+}
+// 取单元格文本（单选/多选/文本）
+function cityCellText(cell){
+  if(cell===null||cell===undefined) return '';
+  if(typeof cell==='string') return cell.trim();
+  if(typeof cell==='number') return String(cell);
+  if(Array.isArray(cell)) return cell.map(v=>v&&v.text!==undefined?v.text:v).filter(Boolean).join('').trim();
+  if(cell.text!=null) return String(cell.text).trim();
+  if(cell.value!=null) return String(cell.value).trim();
+  return '';
+}
+// 城市名与地理库对齐：优先匹配该省下的地市全称
+function normalizeCityName(name, provAd){
+  if(!name) return '';
+  const known=state.names.cityNamesByProv && state.names.cityNamesByProv[provAd];
+  if(known && known.length){
+    for(const cn of known){ if(cn===name) return cn; }
+    const sn=shortName(name);
+    for(const cn of known){ if(cn===name+'市'||shortName(cn)===sn) return cn; }
+    for(const cn of known){ if(cn.includes(sn)&&sn.length>=2) return cn; }
+  }
+  return name;
 }
 
 /* ============ 颜色工具 ============ */
@@ -563,11 +599,16 @@ function backToCountry(){
 }
 
 /* ============ 数据条件 ============ */
-function makeDataCondition(tableId, regionFid, valueFid, rollup){
+// 支持：区域字段(省) + 可选城市字段 + 可选数值字段
+// 返回的 data 每行按 groups 顺序排列：[区域列, (城市列), (数值列)]
+// 单列旧模式兼容：groups 只有区域列
+function makeDataCondition(tableId, regionFid, cityFid, valueFid, rollup){
+  const groups=[{ fieldId:regionFid, mode:'integrated' }];
+  if(cityFid) groups.push({ fieldId:cityFid, mode:'integrated' });
   return {
     tableId,
     dataRange:{ type:'ALL' },
-    groups:[{ fieldId:regionFid, mode:'integrated' }],
+    groups,
     series: valueFid ? [{ fieldId:valueFid, rollup }] : 'COUNTA',
   };
 }
@@ -600,7 +641,7 @@ async function enterConfig(initConfig){
   $('chkOverlap').checked = !!cc.allowLabelOverlap;    // 默认关
 
   selT.onchange=()=>loadFieldsForConfig();
-  ['selRegion','selValue','selRollup','selLayerType','selBase','selColor'].forEach(id=>{ $(id).onchange=()=>onConfigChange(); });
+  ['selRegion','selCity','selValue','selRollup','selLayerType','selBase','selColor'].forEach(id=>{ $(id).onchange=()=>onConfigChange(); });
   ['chkLabels','chkOverlap'].forEach(id=>{ $(id).onchange=()=>onConfigChange(); });
   $('okBtn').onclick=doSaveConfig;
 
@@ -615,18 +656,22 @@ async function loadFieldsForConfig(cond0){
   const valueCands=metas.filter(f=>VALUE_TYPES.has(f.type));
   const selR=$('selRegion'); selR.innerHTML='';
   regionCands.forEach(f=>{ const o=document.createElement('option'); o.value=f.id; o.textContent=f.name; selR.appendChild(o); });
+  // 城市字段（可选）
+  const selC=$('selCity'); selC.innerHTML='<option value="">（不分城市 / 从区域字段解析）</option>';
+  regionCands.forEach(f=>{ const o=document.createElement('option'); o.value=f.id; o.textContent=f.name; selC.appendChild(o); });
   const selV=$('selValue'); selV.innerHTML='<option value="">（按条数计数）</option>';
   valueCands.forEach(f=>{ const o=document.createElement('option'); o.value=f.id; o.textContent=f.name; selV.appendChild(o); });
   if(cond0){
     if(cond0.groups&&cond0.groups[0]) selR.value=cond0.groups[0].fieldId;
+    if(cond0.groups&&cond0.groups[1]) selC.value=cond0.groups[1].fieldId; else selC.value='';
     if(cond0.series&&cond0.series!=='COUNTA'&&cond0.series[0]){ selV.value=cond0.series[0].fieldId; $('selRollup').value=cond0.series[0].rollup||'SUM'; } else selV.value='';
   }
   if(!selR.value){ const loc=regionCands.find(f=>f.type===FieldType.Location)||regionCands.find(f=>/省|市|地址|区域|地区/.test(f.name)); if(loc) selR.value=loc.id; }
   if((!cond0||!cond0.series||cond0.series==='COUNTA') && !selV.value){ const v=valueCands.find(f=>/金额|数量|收入|业绩|销售额|total|amount|value|count/i.test(f.name)); if(v) selV.value=v.id; }
 }
 async function onConfigChange(){
-  const tableId=$('selTable').value, regionFid=$('selRegion').value, valueFid=$('selValue').value, rollup=$('selRollup').value;
-  state.regionField=regionFid; state.valueField=valueFid||null; state.rollup=rollup;
+  const tableId=$('selTable').value, regionFid=$('selRegion').value, cityFid=$('selCity').value, valueFid=$('selValue').value, rollup=$('selRollup').value;
+  state.regionField=regionFid; state.cityField=cityFid||null; state.valueField=valueFid||null; state.rollup=rollup;
   state.layerType=$('selLayerType').value; state.baseStyle=$('selBase').value; state.color=$('selColor').value;
   state.showLabels=$('chkLabels').checked; state.allowLabelOverlap=$('chkOverlap').checked;
   $('okBtn').disabled=!(tableId&&regionFid);
@@ -634,7 +679,7 @@ async function onConfigChange(){
   setBase('cfgMap', state.baseStyle);
   if(!regionFid) return;
   if(state.namesReady){ try{ await state.namesReady; }catch(e){} }
-  const cond=makeDataCondition(tableId,regionFid,valueFid||null,rollup);
+  const cond=makeDataCondition(tableId,regionFid,cityFid||null,valueFid||null,rollup);
   const data=await fetchPreview(cond);
   const agg=aggregateData(data);
   if(Object.keys(agg.provSum).length){
@@ -645,8 +690,8 @@ async function onConfigChange(){
   }
 }
 async function doSaveConfig(){
-  const tableId=$('selTable').value, regionFid=$('selRegion').value, valueFid=$('selValue').value||null, rollup=$('selRollup').value;
-  const cond=makeDataCondition(tableId,regionFid,valueFid,rollup);
+  const tableId=$('selTable').value, regionFid=$('selRegion').value, cityFid=$('selCity').value||null, valueFid=$('selValue').value||null, rollup=$('selRollup').value;
+  const cond=makeDataCondition(tableId,regionFid,cityFid,valueFid,rollup);
   const config={ dataConditions:[cond], customConfig:{
     valueName: valueFid? $('selValue').selectedOptions[0].text : '记录数',
     rollup, layerType:$('selLayerType').value, baseStyle:$('selBase').value, color:$('selColor').value,
@@ -672,6 +717,12 @@ async function enterView(){
   const cc=(config&&config.customConfig)||{};
   state.layerType=cc.layerType||'region'; state.baseStyle=cc.baseStyle||'standard'; state.color=cc.color||'#1664ff';
   state.showLabels=(cc.showLabels!==false); state.allowLabelOverlap=!!cc.allowLabelOverlap;
+  // 从保存的数据条件恢复「是否有独立城市列」——决定聚合时的列索引
+  try{
+    const dc=config && config.dataConditions && config.dataConditions[0];
+    const g=dc && dc.groups;
+    state.cityField = (g && g.length>=2) ? g[1].fieldId : null;
+  }catch(e){ state.cityField=null; }
   setBase('map', state.baseStyle);
 
   const agg=aggregateData(data); state.lastAgg=agg;
