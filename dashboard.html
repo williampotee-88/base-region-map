@@ -62,6 +62,19 @@
   /* 底图滤镜：深色 */
   #map.dark-base .leaflet-tile-pane,#cfgMap.dark-base .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9);}
   /* 深色底图下文字/控件仍清晰，靠 overlay 已处理 */
+
+  /* 地图常驻标签 */
+  .map-label{pointer-events:none;white-space:nowrap;text-align:center;
+    font-size:11px;line-height:1.25;color:#1d2129;
+    text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 2px #fff,0 0 2px #fff;}
+  .map-label *{pointer-events:none;}
+  .leaflet-marker-pane .map-label-wrap,.leaflet-marker-icon.map-label-wrap{pointer-events:none !important;}
+  .map-label .nm{font-weight:600;}
+  .map-label .num{display:inline-block;margin-top:1px;padding:0 4px;border-radius:4px;
+    background:rgba(22,100,255,.88);color:#fff;font-weight:600;font-size:11px;text-shadow:none;}
+  .map-label .num.zero{background:rgba(134,144,156,.55);font-weight:500;}
+  .map-label.compact{font-size:10px;}
+  .map-label.compact .num{font-size:10px;padding:0 3px;}
 </style>
 </head>
 <body>
@@ -171,23 +184,69 @@ function buildAliases(cn){
   }
   const extra={北京:'110000',上海:'310000',天津:'120000',重庆:'500000',内蒙古:'150000',广西:'450000',西藏:'540000',宁夏:'640000',新疆:'650000',香港:'810000',澳门:'820000',台湾:'710000'};
   for(const k in extra){ if(!alias[k]) alias[k]=extra[k]; }
-  return {provByAd:byAd, provAlias:alias};
+  return {provByAd:byAd, provAlias:alias, cityNamesByProv:{}};
+}
+
+// 预加载 34 省地市 geo，建立「省adcode -> [地市全称...]」名库，供文本地址匹配城市
+async function buildCityIndex(provAdList){
+  const result={};
+  await Promise.all(provAdList.map(async(ad)=>{
+    const geo=await loadProvinceGeo(ad);
+    if(geo && geo.features){ result[ad]=geo.features.map(f=>f.properties&&f.properties.name).filter(Boolean); }
+    else { result[ad]=[]; }
+  }));
+  return result;
 }
 function resolveRegionValue(val){
   if(val===null||val===undefined) return null;
-  const text=(val.text!=null?val.text:(val.value!=null?String(val.value):''));
+
+  // 1) 飞书「地理位置」字段：{ pname, cityname, adname, name, fullAddress, location }
+  if(typeof val==='object' && (val.pname || val.cityname || val.fullAddress || val.province)){
+    const pname = val.pname||val.province||'';
+    const cityRaw = val.cityname||val.city||'';
+    const provAd = resolveProvinceAd(pname) || resolveProvinceAd(val.fullAddress||'') || resolveProvinceAd(val.name||'');
+    if(!provAd) return null;
+    return { provAd, cityName: cityRaw||'', adName: val.adname||val.district||'' };
+  }
+
+  // 2) 文本 / 单选值
+  const text=(val.text!=null?val.text:(val.value!=null?String(val.value):(typeof val==='string'?val:'')));
+  if(!text || !String(text).trim()) return null;
+  const provAd=resolveProvinceAd(text);
+  if(!provAd) return null;
+  // 城市：先用已知地市名库匹配，再回退正则
+  const cityName=matchCityName(text, provAd);
+  return { provAd, cityName };
+}
+
+// 从文本里识别省级 adcode（最长别名优先）
+function resolveProvinceAd(text){
   if(!text) return null;
-  let provAd=null;
+  const s=String(text);
   const aliases=Object.keys(state.names.provAlias).sort((a,b)=>b.length-a.length);
-  for(const a of aliases){ if(a && text.includes(a)){ provAd=state.names.provAlias[a]; break; } }
-  const m=text.match(/[一-龥]{2,}(市|地区|自治州|盟)/);
-  return provAd? {provAd, cityName:m?m[0]:''} : null;
+  for(const a of aliases){ if(a && s.includes(a)) return state.names.provAlias[a]; }
+  return null;
+}
+
+// 在文本中匹配该省下的地市全称（避免把区/县误当市）
+function matchCityName(text, provAd){
+  const s=String(text);
+  // 若文本自带“xx市/xx地区/xx自治州/xx盟”先取
+  const m=s.match(/[一-龥]{2,}(?:市|地区|自治州|盟)/);
+  const known=state.names.cityNamesByProv && state.names.cityNamesByProv[provAd];
+  if(known && known.length){
+    // 优先：已知地市全称出现在文本里
+    for(const cn of known){ if(cn && s.includes(cn)) return cn; }
+    // 次选：已知地市去“市”字的短名出现在文本里
+    for(const cn of known){ const sn=shortName(cn); if(sn.length>=2 && s.includes(sn)) return cn; }
+  }
+  return m?m[0]:'';
 }
 
 /* ============ 聚合 ============ */
 function aggregateData(data){
-  const provSum={}, citySum={}; let total=0, matched=0;
-  if(!data||!data.length) return {provSum,citySum,total,matched,count:0};
+  const provSum={}, citySum={}, distSum={}; let total=0, matched=0;
+  if(!data||!data.length) return {provSum,citySum,distSum,total,matched,count:0};
   for(const row of data){
     if(!row||!row.length) continue;
     const reg=resolveRegionValue(row[0]); if(!reg) continue;
@@ -196,9 +255,11 @@ function aggregateData(data){
     if(row[1]){ val=(typeof row[1].value==='number')?row[1].value:(parseFloat(String(row[1].value??row[1].text??'').replace(/[^0-9.\-]/g,''))||0); }
     total+=val;
     provSum[reg.provAd]=(provSum[reg.provAd]||0)+val;
-    if(reg.cityName){ const k=state.names.provByAd[reg.provAd]||reg.provAd; citySum[k]=citySum[k]||{}; citySum[k][reg.cityName]=(citySum[k][reg.cityName]||0)+val; }
+    const k=state.names.provByAd[reg.provAd]||reg.provAd;
+    if(reg.cityName){ citySum[k]=citySum[k]||{}; citySum[k][reg.cityName]=(citySum[k][reg.cityName]||0)+val; }
+    if(reg.adName){ distSum[k]=distSum[k]||{}; distSum[k][reg.adName]=(distSum[k][reg.adName]||0)+val; }
   }
-  return {provSum,citySum,total,matched,count:data.length};
+  return {provSum,citySum,distSum,total,matched,count:data.length};
 }
 
 /* ============ 颜色工具 ============ */
@@ -255,7 +316,7 @@ async function drawMap(mapKey, agg, opts){
   const m=ensureMap(mapKey);
   const ls=state.layerState[mapKey]=state.layerState[mapKey]||{};
   // 清旧图层
-  ['geo','heat','marker'].forEach(k=>{ if(ls[k]){ m.removeLayer(ls[k]); ls[k]=null; } });
+  ['geo','heat','marker','labels'].forEach(k=>{ if(ls[k]){ m.removeLayer(ls[k]); ls[k]=null; } });
   if(!agg || !Object.keys(agg.provSum).length){ m.invalidateSize(); return false; }
 
   const base = opts.color || state.color;
@@ -280,9 +341,23 @@ async function drawMap(mapKey, agg, opts){
   // 计算每个 feature 的 value
   const featVal = {};   // featureName -> value
   if(drill){
-    // 地市：用 citySum[drill.name]
+    // 下钻：geo 下级可能是 city（普通省）或 district（直辖市）
+    const lv = geo.features[0] && geo.features[0].properties.level;   // 'city' | 'district'
     const cityMap = agg.citySum[drill.name] || {};
-    for(const f of geo.features){ const nm=f.properties.name; featVal[nm]=cityMap[nm] ?? (cityMap[shortName(nm)] ?? 0); }
+    const distMap = agg.distSum[drill.name] || {};
+    const primary = (lv==='district') ? distMap : cityMap;
+    const fallback = (lv==='district') ? cityMap : distMap;
+    for(const f of geo.features){
+      const nm=f.properties.name;
+      let v = primary[nm];
+      if(v===undefined) v = primary[shortName(nm)];
+      // 回退：短名去掉“市/区/县”后在另一个层级表里找
+      if(v===undefined){
+        const sn=shortName(nm);
+        for(const key in fallback){ if(shortName(key)===sn){ v=(v||0)+fallback[key]; } }
+      }
+      featVal[nm]= v||0;
+    }
   } else {
     for(const f of geo.features){ const ad=String(f.properties.adcode); featVal[f.properties.name]=agg.provSum[ad]||0; }
   }
@@ -300,10 +375,14 @@ async function drawMap(mapKey, agg, opts){
         lyr.bindPopup(`<b>${nm}</b><br/>数值：${fmtNum(v)}<br/>占比：${pct}%`);
         lyr.on('mouseover',()=>lyr.setStyle({weight:2,color:'#ffb454'}));
         lyr.on('mouseout',()=>lyr.setStyle({weight:1,color:'#fff'}));
-        if(!drill && v>0){ const ad=String(feature.properties.adcode); if(state.provinceGeo[ad]!==undefined || true){ lyr.on('click',()=>drillTo(ad,nm)); } }
+        // 全国层级：点击下钻到地市（有几何即可点，不再要求 v>0）
+        if(!drill){ lyr.on('click',()=>drillTo(String(feature.properties.adcode),nm)); }
+        lyr.bindTooltip(nm,{sticky:true,direction:'top',className:'leaflet-tooltip-lite'});
       }
     }).addTo(m);
     ls.geo=layer;
+    // 常驻标签：省级显示省名+总数值；地市级显示市名+数值
+    ls.labels=makeValueLabels(geo, featVal, m, !drill);
     fitGeo(m, geo);
   }
 
@@ -335,6 +414,7 @@ async function drawMap(mapKey, agg, opts){
     }
     group.addTo(m);
     ls.marker=group;
+    ls.labels=makeValueLabels(geo, featVal, m, !drill);
     fitGeo(m, geo);
   }
 
@@ -342,6 +422,38 @@ async function drawMap(mapKey, agg, opts){
   updateLegend(min,max,base,layerType);
   m.invalidateSize();
   return true;
+}
+
+// 生成常驻数值标签（名称 + 数值），东南部密集时自动缩小字号
+// isCountry=true 时：只标注有数据的省，用简称，避免全国视图过于拥挤
+function makeValueLabels(geo, featVal, m, isCountry){
+  const group=L.layerGroup();
+  const feats=geo.features;
+  // 估算特征在地图上的像素间距，决定是否紧凑字型
+  let dense=false;
+  try{
+    const pts=[];
+    for(const f of feats){ const c=f.properties.center||f.properties.centroid; if(c) pts.push(m.latLngToLayerPoint([c[1],c[0]])); }
+    if(pts.length>3){
+      let minD=Infinity;
+      for(let i=0;i<pts.length;i++)for(let j=i+1;j<pts.length;j++){ const dx=pts[i].x-pts[j].x,dy=pts[i].y-pts[j].y,d=Math.hypot(dx,dy); if(d>0&&d<minD) minD=d; }
+      dense = minD < 46;
+    }
+  }catch(e){}
+  const compact = dense ? 'compact' : '';
+  for(const f of feats){
+    const c=f.properties.center||f.properties.centroid; if(!c) continue;
+    const nm=f.properties.name; const v=featVal[nm]||0;
+    // 全国视图：无数据的省不标注，避免拥挤；地市视图：全部标注（含0）
+    if(isCountry && v<=0) continue;
+    const label = isCountry ? shortName(nm) : nm;
+    const html = `<div class="nm">${label}</div><div class="num">${fmtNum(v)}</div>`;
+    const icon=L.divIcon({ className:'map-label '+compact, html, iconSize:null, iconAnchor:[0,0] });
+    const mk=L.marker([c[1],c[0]], { icon, interactive:false, keyboard:false, zIndexOffset:-100 });
+    group.addLayer(mk);
+  }
+  group.addTo(m);
+  return group;
 }
 function fitGeo(m, geo){
   try{ const layer=L.geoJSON(geo); const b=layer.getBounds(); if(b.isValid()) m.fitBounds(b,{padding:[16,16]}); }catch(e){}
@@ -370,10 +482,18 @@ function updateLegend(min,max,base,layerType){
 
 /* ============ 下钻 ============ */
 function drillTo(adcode,name){
-  state.level='province'; state.drillProv={adcode,name};
-  $('crumbText').textContent=name+' · 地市'; $('backBtn').classList.add('show');
   const agg=state.lastAgg; if(!agg) return;
-  drawMap('map', agg, { layerType:state.layerType, color:state.color, drill:{adcode,name} });
+  // 先探测该省是否有地市几何数据；没有（如台湾数据源缺失）则提示，不切换视图
+  loadProvinceGeo(adcode).then(geo=>{
+    if(!geo || !geo.features || !geo.features.length){
+      const crumb=$('crumb');
+      if(crumb){ crumb.dataset.msg='该区域暂无地市级数据'; setTimeout(()=>{ delete crumb.dataset.msg; }, 2000); }
+      return;
+    }
+    state.level='province'; state.drillProv={adcode,name};
+    $('crumbText').textContent=name+' · 地市'; $('backBtn').classList.add('show');
+    drawMap('map', agg, { layerType:state.layerType, color:state.color, drill:{adcode,name} });
+  });
 }
 function backToCountry(){
   state.level='country'; state.drillProv=null;
@@ -513,7 +633,16 @@ async function init(){
   const isView=(st===DashboardState.View||st===DashboardState.FullScreen);
   document.getElementById(isView?'view':'config').style.display='block';
 
-  state.namesReady=fetch('data/cn.json').then(r=>r.json()).then(cn=>{ const a=buildAliases(cn); state.names=a; state.cnGeo=cn; return cn; })
+  state.namesReady=fetch('data/cn.json').then(r=>r.json()).then(async cn=>{
+      const a=buildAliases(cn); state.names=a; state.cnGeo=cn;
+      // 预加载各省地市名库（用于文本地址识别到地市）。失败不影响省级展示。
+      try{
+        const provAds=cn.features.map(f=>String(f.properties.adcode)).filter(ad=>ad && ad.length===6);
+        const idx=await buildCityIndex(provAds);
+        state.names.cityNamesByProv=idx;
+      }catch(e){ console.warn('地市名库加载失败，将仅按正则识别城市', e); }
+      return cn;
+    })
     .catch(e=>{ fatal('加载地图数据失败: '+e.message); throw e; });
 
   dashboard.getTheme().catch(()=>{});
