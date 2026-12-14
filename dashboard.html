@@ -20,6 +20,9 @@
     display:flex;gap:8px;align-items:center;box-shadow:0 1px 4px rgba(0,0,0,.12);}
   #crumb .back{color:var(--brand);cursor:pointer;font-weight:600;display:none;}
   #crumb .back.show{display:inline;}
+  #noCityNote{display:none;position:absolute;top:44px;left:10px;z-index:800;max-width:calc(100% - 20px);
+    background:rgba(255,247,230,.97);border:1px solid #ffd591;border-radius:7px;padding:4px 9px;
+    font-size:11px;color:#a8631a;box-shadow:0 1px 4px rgba(0,0,0,.1);}
   #legend{position:absolute;right:10px;bottom:10px;z-index:800;background:rgba(255,255,255,.94);
     border:1px solid var(--border);border-radius:7px;padding:7px 10px;font-size:11px;color:var(--sub);
     box-shadow:0 1px 4px rgba(0,0,0,.12);}
@@ -89,6 +92,7 @@
   <div id="view">
     <div id="map"></div>
     <div id="crumb"><span class="back" id="backBtn">‹ 返回全国</span><span id="crumbText">全国</span></div>
+    <div id="noCityNote"></div>
     <div id="mapTools"><button id="exportBtn" title="导出 PNG">⬇ 导出</button></div>
     <div id="legend" style="display:none;">
       <div id="legendTitle" style="font-weight:600;color:var(--text);margin-bottom:2px;">数值</div>
@@ -303,8 +307,8 @@ function cellNum(cell){
 // 不写死列顺序：按「内容」识别 区域列 / 数值列 / 城市列。
 // 这样无论 SDK 多分组时列顺序如何变化，都能正确取值，避免数值读错列导致“被大量筛掉”。
 function aggregateData(data){
-  const provSum={}, citySum={}, distSum={}; let total=0, matched=0;
-  if(!data||!data.length) return {provSum,citySum,distSum,total,matched,count:0};
+  const provSum={}, citySum={}, distSum={}, noCitySum={}; let total=0, matched=0;
+  if(!data||!data.length) return {provSum,citySum,distSum,noCitySum,total,matched,count:0};
   const hasCity = !!state.cityField;
   for(const row of data){
     if(!row||!row.length) continue;
@@ -338,9 +342,10 @@ function aggregateData(data){
     const k=state.names.provByAd[reg.provAd]||reg.provAd;
     const cityNorm = cityName ? normalizeCityName(cityName, reg.provAd) : '';
     if(cityNorm){ citySum[k]=citySum[k]||{}; citySum[k][cityNorm]=(citySum[k][cityNorm]||0)+val; }
+    else { noCitySum[k]=(noCitySum[k]||0)+val; }   // 无城市归属 → 记入“未填城市”，下钻时提示，不丢量
     if(reg.adName){ distSum[k]=distSum[k]||{}; distSum[k][reg.adName]=(distSum[k][reg.adName]||0)+val; }
   }
-  return {provSum,citySum,distSum,total,matched,count:data.length};
+  return {provSum,citySum,distSum,noCitySum,total,matched,count:data.length};
 }
 
 // 城市名与地理库对齐：精确 → 短名(去市/区/自治州等) → 全地址包含 → 短名包含
@@ -472,8 +477,18 @@ async function drawMap(mapKey, agg, opts){
       }
       featVal[nm]= v||0;
     }
+    // 「未填城市」提示：该省有城市为空的数据，下钻时各市合计会小于省总量。在面包屑下方标注，便于对账。
+    try{
+      const nc = (agg.noCitySum && agg.noCitySum[drill.name]) || 0;
+      const bar = document.getElementById('noCityNote');
+      if(bar){
+        if(nc>0){ bar.style.display='block'; bar.textContent = '⚠ 含 '+fmtNum(nc)+' 未归属到具体城市（已计入省总量，故各市合计会比省总量少）'; }
+        else { bar.style.display='none'; }
+      }
+    }catch(e){}
   } else {
     for(const f of geo.features){ const ad=String(f.properties.adcode); featVal[f.properties.name]=agg.provSum[ad]||0; }
+    const bar=document.getElementById('noCityNote'); if(bar) bar.style.display='none';
   }
 
   /* --- 区域填色 --- */
