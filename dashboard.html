@@ -165,9 +165,25 @@ const $ = id => document.getElementById(id);
 const fatal = (msg)=> window.__fatal ? window.__fatal(msg) : console.error(msg);
 const L = window.L;
 
+// 诊断开关：URL 带 ?debug=1 或 window.__diag=true 时，把原始取数与聚合情况打印到控制台 + 页面角标
+window.__diag = /(?:\?|&)debug=1/.test(location.search);
+function diagLog(tag, cond, data){
+  if(!window.__diag) return;
+  try{
+    const rows = Array.isArray(data)? data.length : (data&&data.length!=null?data.length:'?');
+    console.log('['+tag+'] cond=', JSON.stringify(cond));
+    console.log('['+tag+'] rows=', rows);
+    if(Array.isArray(data)) data.slice(0,3).forEach((r,i)=> console.log('  row'+i, JSON.stringify(r)));
+    let el=document.getElementById('__diagbar');
+    if(!el){ el=document.createElement('div'); el.id='__diagbar';
+      el.style.cssText='position:fixed;left:6px;bottom:6px;z-index:99999;background:rgba(0,0,0,.82);color:#fff;font:11px/1.4 monospace;padding:5px 8px;border-radius:6px;max-width:70%;white-space:pre-wrap;';
+      document.body.appendChild(el); }
+    el.textContent='[DIAG '+tag+'] rows='+rows+'  groups='+((cond&&cond.groups)||[]).length+'  series='+(cond&&cond.series&&cond.series!=='COUNTA'?'#{1}':cond&&cond.series);
+  }catch(e){ console.warn('diag err',e); }
+}
+
 const state = {
-  mode:null, config:null,
-  tables:[], curTableId:null, curTableName:null,
+  mode:null, config:null, tables:[], curTableId:null, curTableName:null,
   regionField:null, cityField:null, valueField:null, rollup:'SUM',
   layerType:'region', baseStyle:'standard', color:'#1664ff',
   showLabels:true, allowLabelOverlap:false,
@@ -257,57 +273,87 @@ function matchCityName(text, provAd){
   return m?m[0]:'';
 }
 
+/* ============ 单元格解析 ============ */
+// 取单元格文本（单选/多选/文本/位置）
+function cellText(cell){
+  if(cell===null||cell===undefined) return '';
+  if(typeof cell==='string') return cell.trim();
+  if(typeof cell==='number') return String(cell);
+  if(Array.isArray(cell)) return cell.map(v=>v&&v.text!==undefined?v.text:v).filter(x=>x!=null&&x!=='').join('').trim();
+  if(cell.text!=null) return String(cell.text).trim();
+  if(cell.value!=null && typeof cell.value!=='object') return String(cell.value).trim();
+  if(cell.name!=null) return String(cell.name).trim();
+  return '';
+}
+// 取单元格数值；不是数值则返回 null（用于按内容识别「数值列」，不依赖固定下标）
+function cellNum(cell){
+  if(cell===null||cell===undefined) return null;
+  if(typeof cell==='number') return isNaN(cell)?null:cell;
+  if(typeof cell==='string'){ const t=cell.trim(); if(!t) return null; const n=parseFloat(t.replace(/[^0-9.\-]/g,'')); return isNaN(n)?null:n; }
+  if(Array.isArray(cell)){ for(const v of cell){ const n=cellNum(v); if(n!==null) return n; } return null; }
+  if(typeof cell==='object'){
+    if(typeof cell.value==='number') return cell.value;
+    if(cell.value!=null && typeof cell.value!=='object'){ const n=parseFloat(String(cell.value).replace(/[^0-9.\-]/g,'')); if(!isNaN(n)) return n; }
+    // 位置等对象不算数值
+  }
+  return null;
+}
+
 /* ============ 聚合 ============ */
-// data 每行: [区域列, (城市列), (数值列)] —— 城市列存在时索引顺延
+// 不写死列顺序：按「内容」识别 区域列 / 数值列 / 城市列。
+// 这样无论 SDK 多分组时列顺序如何变化，都能正确取值，避免数值读错列导致“被大量筛掉”。
 function aggregateData(data){
   const provSum={}, citySum={}, distSum={}; let total=0, matched=0;
   if(!data||!data.length) return {provSum,citySum,distSum,total,matched,count:0};
   const hasCity = !!state.cityField;
-  const valIdx = hasCity ? 2 : 1;
   for(const row of data){
     if(!row||!row.length) continue;
-    // 区域列：解析省（若该列本身也含市信息，reg.cityName 作为兜底城市）
-    const reg=resolveRegionValue(row[0]); if(!reg) continue;
+
+    // 1) 区域列：先试 row[0]，失败再逐列扫描能解析出省的单元格
+    let rIdx=-1, reg=resolveRegionValue(row[0]);
+    if(reg){ rIdx=0; }
+    else { for(let i=1;i<row.length;i++){ const r=resolveRegionValue(row[i]); if(r){ rIdx=i; reg=r; break; } } }
+    if(!reg) continue;          // 定位不到省 → 跳过（真实无法归类）
     matched++;
-    // 独立城市列：取该列文本，优先作为城市名
-    let cityName = reg.cityName;
+
+    // 2) 数值列：先试最后一列，失败再从后往前扫描数值单元格
+    let vIdx=-1, val=cellNum(row[row.length-1]);
+    if(val!==null){ vIdx=row.length-1; }
+    else { for(let i=row.length-1;i>=0;i--){ if(i===rIdx) continue; const n=cellNum(row[i]); if(n!==null){ vIdx=i; val=n; break; } } }
+    if(val===null) val=1;       // 无数值列 = 按行计数
+
+    // 3) 城市列：独立城市字段时，取「既非区域列、也非数值列」的第一个文本单元格
+    //    注意：全地址（含省+市）也要认，不能因能解析出省就排除
+    let cityName = reg.cityName || '';
     if(hasCity){
-      const cv = cityCellText(row[1]);
-      if(cv) cityName = cv;
+      for(let i=0;i<row.length;i++){
+        if(i===rIdx||i===vIdx) continue;
+        const t=cellText(row[i]);
+        if(t){ cityName=t; break; }
+      }
     }
-    let val=1;
-    const cell=row[valIdx];
-    if(cell){ val=(typeof cell==='number')?cell:(typeof cell.value==='number'?cell.value:(parseFloat(String(cell.value??cell.text??'').replace(/[^0-9.\-]/g,''))||0)); }
+
     total+=val;
     provSum[reg.provAd]=(provSum[reg.provAd]||0)+val;
     const k=state.names.provByAd[reg.provAd]||reg.provAd;
-    // 城市名归一：与 geo 地市全称对齐（"深圳" -> "深圳市"）
     const cityNorm = cityName ? normalizeCityName(cityName, reg.provAd) : '';
     if(cityNorm){ citySum[k]=citySum[k]||{}; citySum[k][cityNorm]=(citySum[k][cityNorm]||0)+val; }
     if(reg.adName){ distSum[k]=distSum[k]||{}; distSum[k][reg.adName]=(distSum[k][reg.adName]||0)+val; }
   }
   return {provSum,citySum,distSum,total,matched,count:data.length};
 }
-// 取单元格文本（单选/多选/文本）
-function cityCellText(cell){
-  if(cell===null||cell===undefined) return '';
-  if(typeof cell==='string') return cell.trim();
-  if(typeof cell==='number') return String(cell);
-  if(Array.isArray(cell)) return cell.map(v=>v&&v.text!==undefined?v.text:v).filter(Boolean).join('').trim();
-  if(cell.text!=null) return String(cell.text).trim();
-  if(cell.value!=null) return String(cell.value).trim();
-  return '';
-}
-// 城市名与地理库对齐：优先匹配该省下的地市全称
+
+// 城市名与地理库对齐：精确 → 短名(去市/区/自治州等) → 全地址包含 → 短名包含
 function normalizeCityName(name, provAd){
   if(!name) return '';
+  name=String(name).trim();
   const known=state.names.cityNamesByProv && state.names.cityNamesByProv[provAd];
-  if(known && known.length){
-    for(const cn of known){ if(cn===name) return cn; }
-    const sn=shortName(name);
-    for(const cn of known){ if(cn===name+'市'||shortName(cn)===sn) return cn; }
-    for(const cn of known){ if(cn.includes(sn)&&sn.length>=2) return cn; }
-  }
+  if(!known||!known.length) return name;
+  for(const cn of known){ if(cn===name) return cn; }                       // 精确
+  const sn=shortName(name);
+  for(const cn of known){ if(shortName(cn)===sn) return cn; }              // 短名匹配
+  for(const cn of known){ if(cn.length>=2 && name.includes(cn)) return cn; } // 全地址(含地市全称)
+  for(const cn of known){ const cns=shortName(cn); if(cns.length>=2 && name.includes(cns)) return cn; }
   return name;
 }
 
@@ -681,6 +727,7 @@ async function onConfigChange(){
   if(state.namesReady){ try{ await state.namesReady; }catch(e){} }
   const cond=makeDataCondition(tableId,regionFid,cityFid||null,valueFid||null,rollup);
   const data=await fetchPreview(cond);
+  if(window.__diag) diagLog('onConfigChange', cond, data);
   const agg=aggregateData(data);
   if(Object.keys(agg.provSum).length){
     $('cfgEmpty').style.display='none';
@@ -714,6 +761,7 @@ async function enterView(){
   let config=null, data=null;
   try{ config=await dashboard.getConfig(); }catch(e){}
   try{ data=await dashboard.getData(); }catch(e){ console.error('getData',e); }
+  if(window.__diag) diagLog('enterView', config&&config.dataConditions&&config.dataConditions[0], data);
   const cc=(config&&config.customConfig)||{};
   state.layerType=cc.layerType||'region'; state.baseStyle=cc.baseStyle||'standard'; state.color=cc.color||'#1664ff';
   state.showLabels=(cc.showLabels!==false); state.allowLabelOverlap=!!cc.allowLabelOverlap;
