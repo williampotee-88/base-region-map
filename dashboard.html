@@ -348,18 +348,29 @@ function aggregateData(data){
   return {provSum,citySum,distSum,noCitySum,total,matched,count:data.length};
 }
 
-// 城市名与地理库对齐：精确 → 短名(去市/区/自治州等) → 全地址包含 → 短名包含
+// 城市名与地理库对齐：精确 → 短名 → 全地址包含 → 短名包含
+// 返回 '' 表示「无法落到具体地市」(直辖市市级值/填了省名等)，由聚合计入“未落城市”，保证省总量不丢
 function normalizeCityName(name, provAd){
   if(!name) return '';
   name=String(name).trim();
+  const provName = state.names.provByAd[provAd] || '';
+  // 直辖市：城市值=直辖市名(北京/上海/天津/重庆) → 只到市级，下级是区，无法落具体地市 → 归未落城市
+  const muniShort = shortName(provName);            // "北京市"->"北京"
+  const cityShort = shortName(name);
+  if(isMunicipality(provAd) && (name===provName || cityShort===muniShort)) return '';
+  // 城市值填成了省名本身 → 同样视为未细分的市级
+  if(name===provName || cityShort===muniShort) return '';
   const known=state.names.cityNamesByProv && state.names.cityNamesByProv[provAd];
   if(!known||!known.length) return name;
   for(const cn of known){ if(cn===name) return cn; }                       // 精确
-  const sn=shortName(name);
-  for(const cn of known){ if(shortName(cn)===sn) return cn; }              // 短名匹配
+  for(const cn of known){ if(shortName(cn)===cityShort) return cn; }        // 短名匹配
   for(const cn of known){ if(cn.length>=2 && name.includes(cn)) return cn; } // 全地址(含地市全称)
   for(const cn of known){ const cns=shortName(cn); if(cns.length>=2 && name.includes(cns)) return cn; }
-  return name;
+  return '';   // 既不是本省地市、也不是全地址 → 未落城市（如区县名/镇名），省总量仍保留
+}
+// 直辖市 adcode（下级为“区”而非“市”）
+function isMunicipality(ad){
+  return ad==='110000'||ad==='120000'||ad==='310000'||ad==='500000';
 }
 
 /* ============ 颜色工具 ============ */
@@ -477,12 +488,19 @@ async function drawMap(mapKey, agg, opts){
       }
       featVal[nm]= v||0;
     }
-    // 「未填城市」提示：该省有城市为空的数据，下钻时各市合计会小于省总量。在面包屑下方标注，便于对账。
+    // 「未落城市」提示：该省有数据未归属到具体地市（城市为空/直辖市仅到市级/填了省名或区县名）。
+    // 下钻时各市合计会小于省总量，在面包屑下方标注，便于对账。
     try{
       const nc = (agg.noCitySum && agg.noCitySum[drill.name]) || 0;
       const bar = document.getElementById('noCityNote');
       if(bar){
-        if(nc>0){ bar.style.display='block'; bar.textContent = '⚠ 含 '+fmtNum(nc)+' 未归属到具体城市（已计入省总量，故各市合计会比省总量少）'; }
+        if(nc>0){
+          const muni = isMunicipality(String(drill.adcode));
+          bar.style.display='block';
+          bar.textContent = muni
+            ? 'ℹ 含 '+fmtNum(nc)+' 仅到市级（直辖市不细分到区，已计入市总量）'
+            : '⚠ 含 '+fmtNum(nc)+' 未归属到具体城市（已计入省总量，故各市合计会比省总量少）';
+        }
         else { bar.style.display='none'; }
       }
     }catch(e){}
@@ -641,7 +659,20 @@ function updateLegend(min,max,base,layerType){
 /* ============ 下钻 ============ */
 function drillTo(adcode,name){
   const agg=state.lastAgg; if(!agg) return;
-  // 先探测该省是否有地市几何数据；没有（如台湾数据源缺失）则提示，不切换视图
+  // 该省是否真正有「地市级」数据可下钻（citySum/distSum 非空）
+  const hasCityData = (agg.citySum && agg.citySum[name] && Object.keys(agg.citySum[name]).length)
+                   || (agg.distSum && agg.distSum[name] && Object.keys(agg.distSum[name]).length);
+  const provTotal = (agg.provSum && agg.provSum[adcode]) || 0;
+  if(!hasCityData && provTotal>0){
+    // 有省级数据但无地市细分（如直辖市仅到市级、或该省城市全为空）→ 不进下钻，给出提示
+    const crumb=$('crumb');
+    if(crumb){
+      crumb.dataset.msg = (isMunicipality(String(adcode)) ? '直辖市数据仅到市级，不细分到区' : '该地区数据未细分到地市');
+      setTimeout(()=>{ delete crumb.dataset.msg; }, 2600);
+    }
+    return;
+  }
+  // 探测该省是否有地市几何数据；没有（如台湾数据源缺失）则提示，不切换视图
   loadProvinceGeo(adcode).then(geo=>{
     if(!geo || !geo.features || !geo.features.length){
       const crumb=$('crumb');
